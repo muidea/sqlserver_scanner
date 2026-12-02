@@ -11,6 +11,18 @@
 #include "duckdb/common/types/uuid.hpp"
 #include "odbc_types.hpp"
 #include "sqlserver_temporal_utils.hpp"
+#ifdef _WIN32
+// MSVC's <sqltypes.h> (reached through <sql.h>) needs Windows types (INT64,
+// DWORD, WORD, HWND) before it can declare SQLLEN/SQLULEN/GUID. Same pattern
+// odbc_types.hpp already uses; the lean/nominmax guards limit the pollution.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <sql.h>
 #include <sqlext.h>
 #include <cctype>
