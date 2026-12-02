@@ -175,6 +175,39 @@ static bool IsSignedInt64Literal(const string &s) {
 	}
 }
 
+static bool IsCanonicalDecimalLiteral(const string &s) {
+	if (s.empty() || s.size() > 67 || s.find('\0') != string::npos) {
+		return false;
+	}
+	idx_t i = 0;
+	if (s[0] == '-') {
+		i = 1;
+		if (i >= s.size()) {
+			return false;
+		}
+	}
+	idx_t dot = s.find('.', i);
+	if (dot == string::npos || dot == i || dot + 1 >= s.size() || s.find('.', dot + 1) != string::npos) {
+		return false;
+	}
+	idx_t int_len = dot - i;
+	idx_t frac_len = s.size() - dot - 1;
+	if (int_len + frac_len > 65 || (int_len > 1 && s[i] == '0')) {
+		return false;
+	}
+	for (idx_t k = i; k < dot; k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	for (idx_t k = dot + 1; k < s.size(); k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	return true;
+}
+
 static string ValidSQLState(const string &candidate, const string &fallback) {
 	if (candidate.size() == 5) {
 		bool ok = true;
@@ -811,6 +844,12 @@ static string FormatSQLServerDefault(const string &kind, const string &value) {
 		}
 		return "(" + value + ")";
 	}
+	if (kind == "decimal") {
+		if (!IsCanonicalDecimalLiteral(value)) {
+			RejectDDL("0A000", "source_definition", "invalid decimal default");
+		}
+		return "(" + value + ")";
+	}
 	if (kind == "string") {
 		return Literal(value);
 	}
@@ -977,6 +1016,18 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 			}
 			return val;
 		}
+		if (vk == "decimal") {
+			if (!IsCanonicalDecimalLiteral(val)) {
+				RejectLocal();
+			}
+			return val;
+		}
+		if (vk == "boolean") {
+			if (val != "true" && val != "false") {
+				RejectLocal();
+			}
+			return val == "true" ? "1" : "0";
+		}
 		if (vk == "string") {
 			if (val.size() > 4096 || val.find('\0') != string::npos) {
 				RejectLocal();
@@ -990,11 +1041,11 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 		if (leaves > 16 || !ValidName(nd.column_name) || !nd.children.empty() || nd.values.size() != 1) {
 			RejectLocal();
 		}
-		if (nd.value_kind == "integer") {
+		if (nd.value_kind == "integer" || nd.value_kind == "decimal") {
 			if (nd.op != "=" && nd.op != "<>" && nd.op != "<" && nd.op != ">" && nd.op != "<=" && nd.op != ">=") {
 				RejectLocal();
 			}
-		} else if (nd.value_kind == "string") {
+		} else if (nd.value_kind == "string" || nd.value_kind == "boolean") {
 			if (nd.op != "=" && nd.op != "<>") {
 				RejectLocal();
 			}
@@ -1005,8 +1056,9 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 	}
 	if (nd.kind == "in") {
 		leaves++;
-		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() || nd.values.empty() ||
-		    nd.values.size() > 32) {
+		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
+		    (nd.value_kind != "integer" && nd.value_kind != "decimal" && nd.value_kind != "string") ||
+		    nd.values.empty() || nd.values.size() > 32) {
 			RejectLocal();
 		}
 		vector<string> vals;
@@ -1019,11 +1071,11 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 	if (nd.kind == "between") {
 		leaves++;
 		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
-		    nd.value_kind != "integer" || nd.values.size() != 2) {
+		    (nd.value_kind != "integer" && nd.value_kind != "decimal") || nd.values.size() != 2) {
 			RejectLocal();
 		}
-		return Identifier(nd.column_name) + " BETWEEN " + fmt_val("integer", nd.values[0]) + " AND " +
-		       fmt_val("integer", nd.values[1]);
+		return Identifier(nd.column_name) + " BETWEEN " + fmt_val(nd.value_kind, nd.values[0]) + " AND " +
+		       fmt_val(nd.value_kind, nd.values[1]);
 	}
 	if (nd.kind == "and" || nd.kind == "or") {
 		if (!nd.column_name.empty() || !nd.op.empty() || !nd.value_kind.empty() || !nd.values.empty() ||
@@ -1261,6 +1313,10 @@ static SQLServerDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 			}
 		} else if (def.default_kind == "integer") {
 			if (!IsSignedInt64Literal(def.default_value)) {
+				RejectLocal();
+			}
+		} else if (def.default_kind == "decimal") {
+			if (!IsCanonicalDecimalLiteral(def.default_value)) {
 				RejectLocal();
 			}
 		} else if (def.default_kind == "boolean") {
@@ -1730,6 +1786,7 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 			const auto &target_col = i.columns[0];
 			bool widened = false;
 			string collate_clause;
+			string target_type_sql = MapColumnTypeSQLServer(target_col);
 			if (ty == "smallint" && (target_col.type == "integer" || target_col.type == "bigint")) {
 				widened = true;
 			} else if (ty == "int" && target_col.type == "bigint") {
@@ -1748,6 +1805,14 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 						}
 					}
 				}
+			} else if (ty == "varchar" && target_col.type == "varchar") {
+				if (max_len > 0 && target_col.length > max_len && target_col.length <= 4000) {
+					widened = true;
+					target_type_sql = "VARCHAR(" + std::to_string(target_col.length) + ")";
+					if (!collation.empty()) {
+						collate_clause = " COLLATE " + SafeSQLServerCollation(collation);
+					}
+				}
 			} else if (ty == "time" && target_col.type == "time") {
 				widened = target_col.precision > scale && target_col.precision <= 6;
 			} else if (ty == "datetime2" && target_col.type == "timestamp") {
@@ -1762,7 +1827,7 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 			const string df_def = r[11];
 			const bool df_sys_named = r[12] != "0";
 			const string alter_col_sql = "ALTER TABLE " + target + " ALTER COLUMN " + Identifier(i.column_name) +
-			                             " " + MapColumnTypeSQLServer(target_col) + collate_clause +
+			                             " " + target_type_sql + collate_clause +
 			                             (nullable ? " NULL" : " NOT NULL");
 			if (!df_name.empty()) {
 				if (df_def.empty()) {
