@@ -609,9 +609,10 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 	if (catalog.GetCatalogType() != "sqlserver") {
 		throw BinderException("Attached database \"%s\" does not refer to a SQL Server database", db_name);
 	}
+	auto &odbc_catalog = catalog.Cast<ODBCCatalog>();
 	auto &transaction = ODBCTransaction::Get(context, catalog);
 	bool legacy = false;
-	if (category != "capabilities") {
+	if (category != "capabilities" && !odbc_catalog.TryGetCachedLegacyVersion(legacy)) {
 		auto version_result =
 		    transaction.GetConnection().Query("SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(128))",
 		                                      ODBCResultStreaming::FORCE_MATERIALIZATION);
@@ -624,6 +625,7 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 		} catch (...) {
 			throw InvalidInputException("Unable to parse SQL Server product version \"%s\"", version);
 		}
+		odbc_catalog.CacheLegacyVersion(legacy);
 	}
 	auto sql = SQLServerRelationalMetadataSQL(category, schema, legacy, tables);
 	// The ODBC timeout expires before FQE's outer metadata deadline. This is
