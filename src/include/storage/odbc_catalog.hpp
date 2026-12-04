@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "duckdb/common/mutex.hpp"
 #include "storage/odbc_schema_set.hpp"
 #include "storage/odbc_connection_pool.hpp"
 
@@ -71,6 +72,8 @@ public:
 	string GetDefaultSchema() const override {
 		return default_schema;
 	}
+	bool TryGetCachedLegacyVersion(bool &out);
+	void CacheLegacyVersion(bool value);
 
 private:
 	void DropSchema(ClientContext &context, DropInfo &info) override;
@@ -79,6 +82,9 @@ private:
 	ODBCSchemaSet schemas;
 	string default_schema;
 	ODBCConnectionPool connection_pool;
+	mutex version_lock;
+	bool legacy_version_cached = false;
+	bool legacy_version = false;
 };
 
 } // namespace duckdb

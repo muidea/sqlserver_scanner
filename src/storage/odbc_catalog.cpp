@@ -31,6 +31,7 @@ ODBCCatalog::ODBCCatalog(AttachedDatabase &db_p, string connection_string_p, str
 	// try to connect
 	ODBCTypeConfig type_config(db_instance);
 	auto connection = ODBCConnection::Open(type_config, connection_string);
+	bool seed_ok = true;
 	if (default_schema.empty()) {
 		try {
 			auto result = connection->Query("SELECT SCHEMA_NAME()", ODBCResultStreaming::FORCE_MATERIALIZATION);
@@ -39,10 +40,14 @@ ODBCCatalog::ODBCCatalog(AttachedDatabase &db_p, string connection_string_p, str
 				StringUtil::Trim(default_schema);
 			}
 		} catch (...) {
+			seed_ok = false;
 		}
 	}
 	if (default_schema.empty()) {
 		default_schema = "dbo";
+	}
+	if (seed_ok) {
+		connection_pool.SeedConnection(std::move(connection));
 	}
 }
 
@@ -494,7 +499,26 @@ DatabaseSize ODBCCatalog::GetDatabaseSize(ClientContext &context) {
 }
 
 void ODBCCatalog::ClearCache() {
+	{
+		lock_guard<mutex> l(version_lock);
+		legacy_version_cached = false;
+	}
 	schemas.ClearEntries();
+}
+
+bool ODBCCatalog::TryGetCachedLegacyVersion(bool &out) {
+	lock_guard<mutex> l(version_lock);
+	if (!legacy_version_cached) {
+		return false;
+	}
+	out = legacy_version;
+	return true;
+}
+
+void ODBCCatalog::CacheLegacyVersion(bool value) {
+	lock_guard<mutex> l(version_lock);
+	legacy_version = value;
+	legacy_version_cached = true;
 }
 
 PhysicalOperator &ODBCCatalog::PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner,
