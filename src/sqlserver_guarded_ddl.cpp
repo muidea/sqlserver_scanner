@@ -54,6 +54,58 @@ static bool SimpleIntLiteral(const string &s) {
 	return true;
 }
 
+static bool IsSignedInt64Literal(const string &s) {
+	if (s.empty() || s == "-") {
+		return false;
+	}
+	for (idx_t i = 0; i < s.size(); i++) {
+		char c = s[i];
+		if (!((c >= '0' && c <= '9') || (i == 0 && c == '-'))) {
+			return false;
+		}
+	}
+	try {
+		size_t pos = 0;
+		long long val = std::stoll(s, &pos, 10);
+		return pos == s.size() && std::to_string(val) == s;
+	} catch (...) {
+		return false;
+	}
+}
+
+static bool IsCanonicalDecimalLiteral(const string &s) {
+	if (s.empty() || s.size() > 67 || s.find('\0') != string::npos) {
+		return false;
+	}
+	idx_t i = 0;
+	if (s[0] == '-') {
+		i = 1;
+		if (i >= s.size()) {
+			return false;
+		}
+	}
+	idx_t dot = s.find('.', i);
+	if (dot == string::npos || dot == i || dot + 1 >= s.size() || s.find('.', dot + 1) != string::npos) {
+		return false;
+	}
+	idx_t int_len = dot - i;
+	idx_t frac_len = s.size() - dot - 1;
+	if (int_len + frac_len > 65 || (int_len > 1 && s[i] == '0')) {
+		return false;
+	}
+	for (idx_t k = i; k < dot; k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	for (idx_t k = dot + 1; k < s.size(); k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	return true;
+}
+
 static string Quote(const string &s) {
 	string out = "[";
 	for (auto c : s) {
@@ -256,6 +308,8 @@ static string DefaultLiteralSQL(const string &kind, const string &value) {
 		return "NULL";
 	if (kind == "integer" && SimpleIntLiteral(value))
 		return value;
+	if (kind == "decimal" && IsCanonicalDecimalLiteral(value))
+		return value;
 	if (kind == "boolean" && (value == "true" || value == "false"))
 		return value == "true" ? "1" : "0";
 	if (kind == "string" && value.size() <= 4096 && value.find('\0') == string::npos)
@@ -274,7 +328,17 @@ struct DDLColumnDef {
 	string default_value;
 	bool primary_key = false;
 	bool unique = false;
+	bool identity = false;
 	string native_type;
+};
+
+struct DDLCheckNode {
+	string kind;
+	string column_name;
+	string op;
+	string value_kind;
+	vector<string> values;
+	vector<int32_t> children;
 };
 
 struct DDLIntent {
@@ -282,11 +346,12 @@ struct DDLIntent {
 	bool conditional = false;
 	string database, schema, operation, action, name, index, owner, new_name, column_name, query_sql, sql;
 	vector<DDLColumnDef> column_defs;
-	vector<string> columns, constraints, keys;
+	vector<string> columns, constraints, keys, key_orders;
 	vector<string> table_pk_columns;
 	string default_kind, default_value, constraint_name, constraint_kind, check_column, check_operator, check_value,
-	    reference_schema, reference_table, identity_mode;
+	    reference_schema, reference_table, identity_mode, fk_on_delete, fk_on_update;
 	vector<string> constraint_keys, reference_keys;
+	vector<DDLCheckNode> check_nodes;
 
 	static bool Name(const string &s) {
 		return !s.empty() && s.size() <= 128 && s.find('\0') == string::npos;
@@ -294,7 +359,156 @@ struct DDLIntent {
 	static string Text(const Value &v) {
 		if (v.IsNull() || v.type().id() != LogicalTypeId::VARCHAR)
 			throw BinderException("DDL structured input is invalid");
-		return v.GetValue<string>();
+		auto s = v.GetValue<string>();
+		if (s.find('\0') != string::npos)
+			throw BinderException("DDL structured input contains null byte");
+		return s;
+	}
+	static int32_t Int(const Value &v) {
+		if (v.IsNull() || v.type().id() != LogicalTypeId::INTEGER)
+			throw BinderException("DDL structured input is invalid");
+		return v.GetValue<int32_t>();
+	}
+	static vector<DDLCheckNode> ReadCheckNodes(const Value &v) {
+		if (v.IsNull() || v.type().id() != LogicalTypeId::LIST)
+			throw BinderException("DDL check_nodes is invalid");
+		vector<DDLCheckNode> out;
+		const auto &items = ListValue::GetChildren(v);
+		if (items.size() > 32)
+			throw BinderException("DDL check_nodes bound exceeded");
+		const vector<string> expected = {"kind", "column_name", "op", "value_kind", "values", "children"};
+		for (const auto &item : items) {
+			if (item.IsNull() || item.type().id() != LogicalTypeId::STRUCT)
+				throw BinderException("DDL check_node is invalid");
+			const auto &nt = StructType::GetChildTypes(item.type());
+			const auto &nv = StructValue::GetChildren(item);
+			if (nt.size() != expected.size())
+				throw BinderException("DDL check_node fields are invalid");
+			for (idx_t j = 0; j < expected.size(); j++) {
+				if (nt[j].first != expected[j] || nv[j].IsNull())
+					throw BinderException("DDL check_node fields are invalid");
+			}
+			DDLCheckNode nd;
+			nd.kind = Text(nv[0]);
+			nd.column_name = Text(nv[1]);
+			nd.op = Text(nv[2]);
+			nd.value_kind = Text(nv[3]);
+			if (nv[4].type().id() != LogicalTypeId::LIST || nv[5].type().id() != LogicalTypeId::LIST)
+				throw BinderException("DDL check_node lists are invalid");
+			const auto &vitems = ListValue::GetChildren(nv[4]);
+			if (vitems.size() > 32)
+				throw BinderException("DDL check_node values bound exceeded");
+			for (const auto &vi : vitems) {
+				auto vs = Text(vi);
+				if (vs.size() > 4096)
+					throw BinderException("DDL check_node literal bound exceeded");
+				nd.values.push_back(std::move(vs));
+			}
+			const auto &citems = ListValue::GetChildren(nv[5]);
+			if (citems.size() > 16)
+				throw BinderException("DDL check_node children bound exceeded");
+			for (const auto &ci : citems) {
+				nd.children.push_back(Int(ci));
+			}
+			out.push_back(std::move(nd));
+		}
+		return out;
+	}
+	static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx, int depth, vector<int> &parents,
+	                                      idx_t &leaves) {
+		if (depth > 4 || idx >= nodes.size())
+			throw BinderException("DDL check_nodes tree depth or index is invalid");
+		const auto &nd = nodes[idx];
+		auto fmt_val = [&](const string &vk, const string &val) -> string {
+			if (vk == "integer") {
+				if (!IsSignedInt64Literal(val))
+					throw BinderException("DDL check_node integer literal is invalid");
+				return val;
+			}
+			if (vk == "decimal") {
+				if (!IsCanonicalDecimalLiteral(val))
+					throw BinderException("DDL check_node decimal literal is invalid");
+				return val;
+			}
+			if (vk == "boolean") {
+				if (val != "true" && val != "false")
+					throw BinderException("DDL check_node boolean literal is invalid");
+				return val == "true" ? "1" : "0";
+			}
+			if (vk == "string") {
+				if (val.size() > 4096 || val.find('\0') != string::npos)
+					throw BinderException("DDL check_node string literal is invalid");
+				return NLiteral(val);
+			}
+			throw BinderException("DDL check_node value_kind is unsupported");
+		};
+		if (nd.kind == "comparison") {
+			leaves++;
+			if (leaves > 16 || !Name(nd.column_name) || !nd.children.empty() || nd.values.size() != 1)
+				throw BinderException("DDL check_node comparison is invalid");
+			if (nd.value_kind == "integer" || nd.value_kind == "decimal") {
+				if (nd.op != "=" && nd.op != "<>" && nd.op != "<" && nd.op != ">" && nd.op != "<=" && nd.op != ">=")
+					throw BinderException("DDL check_node comparison operator is unsupported");
+			} else if (nd.value_kind == "string" || nd.value_kind == "boolean") {
+				if (nd.op != "=" && nd.op != "<>")
+					throw BinderException("DDL check_node comparison operator is unsupported");
+			} else {
+				throw BinderException("DDL check_node value_kind is unsupported");
+			}
+			return Quote(nd.column_name) + " " + nd.op + " " + fmt_val(nd.value_kind, nd.values[0]);
+		}
+		if (nd.kind == "in") {
+			leaves++;
+			if (leaves > 16 || !Name(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
+			    (nd.value_kind != "integer" && nd.value_kind != "decimal" && nd.value_kind != "string") ||
+			    nd.values.empty() || nd.values.size() > 32)
+				throw BinderException("DDL check_node IN predicate is invalid");
+			vector<string> vals;
+			vals.reserve(nd.values.size());
+			for (const auto &v : nd.values) {
+				vals.push_back(fmt_val(nd.value_kind, v));
+			}
+			return Quote(nd.column_name) + " IN (" + StringUtil::Join(vals, ",") + ")";
+		}
+		if (nd.kind == "between") {
+			leaves++;
+			if (leaves > 16 || !Name(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
+			    (nd.value_kind != "integer" && nd.value_kind != "decimal") || nd.values.size() != 2)
+				throw BinderException("DDL check_node BETWEEN predicate is invalid");
+			return Quote(nd.column_name) + " BETWEEN " + fmt_val(nd.value_kind, nd.values[0]) + " AND " +
+			       fmt_val(nd.value_kind, nd.values[1]);
+		}
+		if (nd.kind == "and" || nd.kind == "or") {
+			if (!nd.column_name.empty() || !nd.op.empty() || !nd.value_kind.empty() || !nd.values.empty() ||
+			    nd.children.size() < 2 || nd.children.size() > 16)
+				throw BinderException("DDL check_node logical operator is invalid");
+			vector<string> parts;
+			parts.reserve(nd.children.size());
+			string joiner = nd.kind == "and" ? " AND " : " OR ";
+			for (int32_t ch : nd.children) {
+				if (ch <= static_cast<int32_t>(idx) || static_cast<idx_t>(ch) >= nodes.size() || parents[ch] != 0)
+					throw BinderException("DDL check_node tree structure is invalid");
+				parents[ch] = 1;
+				parts.push_back("(" + FormatCheckNodeSQLRec(nodes, static_cast<idx_t>(ch), depth + 1, parents, leaves) +
+				                ")");
+			}
+			return StringUtil::Join(parts, joiner);
+		}
+		throw BinderException("DDL check_node kind is unsupported");
+	}
+	static string FormatCheckNodesSQL(const vector<DDLCheckNode> &nodes) {
+		if (nodes.empty() || nodes.size() > 32)
+			throw BinderException("DDL check_nodes count is invalid");
+		vector<int> parents(nodes.size(), 0);
+		idx_t leaves = 0;
+		string expr = FormatCheckNodeSQLRec(nodes, 0, 1, parents, leaves);
+		if (leaves == 0 || parents[0] != 0)
+			throw BinderException("DDL check_nodes tree has no leaves or invalid root");
+		for (idx_t k = 1; k < nodes.size(); k++) {
+			if (parents[k] != 1)
+				throw BinderException("DDL check_nodes contains unreachable node");
+		}
+		return expr;
 	}
 	static string ColumnType(const string &type, int32_t length, int32_t precision, int32_t scale, bool v5) {
 		if (v5) {
@@ -314,6 +528,8 @@ struct DDLIntent {
 				throw BinderException("SQL Server DDL unexpected type modifiers");
 			if (type == "varchar" && length >= 1 && length <= 4000)
 				return "NVARCHAR(" + std::to_string(length) + ")";
+			if (type == "char" && length >= 1 && length <= 4000)
+				return "NCHAR(" + std::to_string(length) + ")";
 			if (length)
 				throw BinderException("SQL Server DDL unexpected column length");
 			if (type == "smallint")
@@ -387,6 +603,10 @@ struct DDLIntent {
 		}
 		names.push_back("columns");
 		names.push_back("keys");
+		const bool v6_has_key_orders = (contract == 6 && types.size() == names.size() + 1);
+		if (v6_has_key_orders) {
+			names.push_back("key_orders");
+		}
 		if (types.size() != names.size())
 			throw BinderException("DDL fields are invalid");
 		for (idx_t i = 0; i < names.size(); i++)
@@ -395,7 +615,9 @@ struct DDLIntent {
 		if (Text(fields[1]) != "EXECUTION_NAME")
 			throw BinderException("DDL contract is unavailable");
 		d.action = Text(fields[2]);
-		if (contract == 6 && d.action != "create_table" && d.action != "add_column" && d.action != "create_table_as")
+		if (contract == 6 && d.action != "create_table" && d.action != "add_column" && d.action != "create_table_as" &&
+		    d.action != "create_index" && d.action != "create_unique_index" && d.action != "add_constraint" &&
+		    d.action != "set_default")
 			throw BinderException("DDL action requires a different contract");
 		if (contract != 6 && d.action == "create_table_as")
 			throw BinderException("DDL action requires contract v6");
@@ -437,9 +659,26 @@ struct DDLIntent {
 				d.reference_keys.push_back(s);
 			}
 		}
+		auto map_fk_action = [](const string &act) -> string {
+			if (act.empty() || act == "no_action") {
+				return "NO ACTION";
+			}
+			if (act == "set_null") {
+				return "SET NULL";
+			}
+			if (act == "cascade") {
+				return "CASCADE";
+			}
+			throw BinderException("SQL Server DDL foreign key action is unsupported");
+		};
 		auto constraint_clause = [&](const string &kind, const vector<string> &ck, const string &rs, const string &rt,
-		                             const vector<string> &rk, const string &col, const string &op,
-		                             const string &val) {
+		                             const vector<string> &rk, const string &col, const string &op, const string &val,
+		                             const string &on_delete, const string &on_update,
+		                             const vector<DDLCheckNode> &cnodes) {
+			if (kind != "foreign_key" && (!on_delete.empty() || !on_update.empty()))
+				throw BinderException("DDL foreign key actions are only valid on foreign_key constraints");
+			if (kind != "check" && !cnodes.empty())
+				throw BinderException("DDL check_nodes are only valid on check constraints");
 			if (kind == "primary_key" || kind == "unique") {
 				if (ck.empty() || ck.size() > 32)
 					throw BinderException("DDL constraint keys are invalid");
@@ -457,9 +696,15 @@ struct DDLIntent {
 				for (auto &k : rk)
 					rqs.push_back(Quote(k));
 				return "FOREIGN KEY (" + StringUtil::Join(cqs, ",") + ") REFERENCES " + Quote(rs) + "." + Quote(rt) +
-				       " (" + StringUtil::Join(rqs, ",") + ")";
+				       " (" + StringUtil::Join(rqs, ",") + ") ON DELETE " + map_fk_action(on_delete) +
+				       " ON UPDATE " + map_fk_action(on_update);
 			}
 			if (kind == "check") {
+				if (!cnodes.empty()) {
+					if (!col.empty() || !op.empty() || !val.empty())
+						throw BinderException("DDL check constraint cannot mix legacy fields and check_nodes");
+					return "CHECK (" + FormatCheckNodesSQL(cnodes) + ")";
+				}
 				if (!Name(col) || !SimpleIntLiteral(val) ||
 				    (op != "=" && op != "<>" && op != "<" && op != ">" && op != "<=" && op != ">="))
 					throw BinderException("DDL check constraint is unsupported");
@@ -476,6 +721,8 @@ struct DDLIntent {
 			const auto &cons = ListValue::GetChildren(fields[idx++]);
 			if (cons.size() > 64)
 				throw BinderException("DDL constraint bound exceeded");
+			if (d.action == "add_constraint" && cons.size() != 1)
+				throw BinderException("DDL add_constraint requires exactly one constraint");
 			for (auto &c : cons) {
 				if (c.IsNull() || c.type().id() != LogicalTypeId::STRUCT)
 					throw BinderException("DDL constraint definition is invalid");
@@ -484,11 +731,17 @@ struct DDLIntent {
 				const vector<string> cnames = {"name",             "kind",            "columns",
 				                               "reference_schema", "reference_table", "reference_columns",
 				                               "check_column",     "check_operator",  "check_value"};
-				if (ct.size() != cnames.size())
+				const bool has_ext = (ct.size() == 12);
+				if (ct.size() != cnames.size() && !has_ext)
 					throw BinderException("DDL constraint fields are invalid");
 				for (idx_t j = 0; j < cnames.size(); j++)
 					if (ct[j].first != cnames[j] || cv[j].IsNull())
 						throw BinderException("DDL constraint fields are invalid");
+				if (has_ext) {
+					if (ct[9].first != "on_delete" || ct[10].first != "on_update" || ct[11].first != "check_nodes" ||
+					    cv[9].IsNull() || cv[10].IsNull() || cv[11].IsNull())
+						throw BinderException("DDL constraint fields are invalid");
+				}
 				string cname = Text(cv[0]), kind = Text(cv[1]);
 				if (!cname.empty() && !Name(cname))
 					throw BinderException("DDL constraint name is invalid");
@@ -509,13 +762,34 @@ struct DDLIntent {
 				auto ck = (kind == "check") ? vector<string>() : read_keys(cv[2]);
 				auto rk = (kind == "foreign_key") ? read_keys(cv[5]) : vector<string>();
 				string rs = Text(cv[3]), rt = Text(cv[4]);
+				string check_col = Text(cv[6]), check_op = Text(cv[7]), check_val = Text(cv[8]);
+				string on_del = has_ext ? Text(cv[9]) : string();
+				string on_upd = has_ext ? Text(cv[10]) : string();
+				vector<DDLCheckNode> cnodes = has_ext ? ReadCheckNodes(cv[11]) : vector<DDLCheckNode>();
 				if (kind == "foreign_key" && rs != d.schema)
 					throw BinderException("DDL foreign key schema must match source schema");
 				if (kind == "primary_key") {
 					d.table_pk_columns.insert(d.table_pk_columns.end(), ck.begin(), ck.end());
 				}
-				auto clause = constraint_clause(kind, ck, rs, rt, rk, Text(cv[6]), Text(cv[7]), Text(cv[8]));
+				auto clause = constraint_clause(kind, ck, rs, rt, rk, check_col, check_op, check_val, on_del, on_upd,
+				                                cnodes);
 				d.constraints.push_back(cname.empty() ? clause : "CONSTRAINT " + Quote(cname) + " " + clause);
+				if (d.action == "add_constraint") {
+					if (!Name(cname))
+						throw BinderException("DDL constraint name is invalid");
+					d.constraint_name = std::move(cname);
+					d.constraint_kind = std::move(kind);
+					d.constraint_keys = std::move(ck);
+					d.reference_schema = std::move(rs);
+					d.reference_table = std::move(rt);
+					d.reference_keys = std::move(rk);
+					d.check_column = std::move(check_col);
+					d.check_operator = std::move(check_op);
+					d.check_value = std::move(check_val);
+					d.fk_on_delete = std::move(on_del);
+					d.fk_on_update = std::move(on_upd);
+					d.check_nodes = std::move(cnodes);
+				}
 			}
 		}
 		if (fields[idx].type().id() != LogicalTypeId::LIST || fields[idx + 1].type().id() != LogicalTypeId::LIST)
@@ -525,12 +799,15 @@ struct DDLIntent {
 		if (cols.size() > 256 || keys.size() > 32)
 			throw BinderException("DDL payload bound exceeded");
 		vector<string> seen;
+		idx_t inline_pk_count = 0;
+		idx_t identity_count = 0;
 		for (auto &col : cols) {
 			if (col.IsNull() || col.type().id() != LogicalTypeId::STRUCT)
 				throw BinderException("DDL column definition is invalid");
 			const auto &ct = StructType::GetChildTypes(col.type());
 			const auto &cv = StructValue::GetChildren(col);
-			idx_t expected_fields = contract == 6 ? 10 : (contract == 5 ? 5 : 3);
+			const bool v6_has_identity = (contract == 6 && ct.size() == 11);
+			idx_t expected_fields = contract == 6 ? (v6_has_identity ? 11 : 10) : (contract == 5 ? 5 : 3);
 			if (ct.size() != expected_fields || ct[0].first != "name" || ct[1].first != "type" ||
 			    ct[2].first != "length" || cv[2].IsNull() || cv[2].type().id() != LogicalTypeId::INTEGER)
 				throw BinderException("DDL column fields are invalid");
@@ -548,7 +825,10 @@ struct DDLIntent {
 				def.precision = cv[3].GetValue<int32_t>();
 				def.scale = cv[4].GetValue<int32_t>();
 			}
-			def.native_type = ColumnType(def.type, def.length, def.precision, def.scale, contract >= 5);
+			if (!(contract == 6 && d.action == "set_default" && def.type.empty() && def.length == 0 &&
+			      def.precision == 0 && def.scale == 0)) {
+				def.native_type = ColumnType(def.type, def.length, def.precision, def.scale, contract >= 5);
+			}
 			string extra;
 			if (contract == 6) {
 				if (ct[5].first != "not_null" || ct[6].first != "default_kind" || ct[7].first != "default_value" ||
@@ -556,6 +836,12 @@ struct DDLIntent {
 				    cv[9].IsNull() || cv[5].type().id() != LogicalTypeId::BOOLEAN ||
 				    cv[8].type().id() != LogicalTypeId::BOOLEAN || cv[9].type().id() != LogicalTypeId::BOOLEAN)
 					throw BinderException("DDL v6 column modifiers are invalid");
+				if (v6_has_identity) {
+					if (ct[10].first != "identity" || cv[10].IsNull() ||
+					    cv[10].type().id() != LogicalTypeId::BOOLEAN)
+						throw BinderException("DDL v6 column identity modifier is invalid");
+					def.identity = cv[10].GetValue<bool>();
+				}
 				def.not_null = cv[5].GetValue<bool>();
 				def.default_kind = Text(cv[6]);
 				def.default_value = Text(cv[7]);
@@ -563,14 +849,27 @@ struct DDLIntent {
 				def.unique = cv[9].GetValue<bool>();
 				if (def.default_kind.empty() && !def.default_value.empty())
 					throw BinderException("DDL column default kind is missing");
+				if (def.identity) {
+					if (d.action != "create_table" || !def.default_kind.empty() ||
+					    (def.type != "smallint" && def.type != "integer" && def.type != "bigint"))
+						throw BinderException("DDL identity column definition is invalid");
+					identity_count++;
+				}
+				if (def.primary_key) {
+					inline_pk_count++;
+				}
 				bool in_table_pk = std::find(d.table_pk_columns.begin(), d.table_pk_columns.end(), def.name) !=
 				                   d.table_pk_columns.end();
-				bool eff_nn = def.not_null || def.primary_key || in_table_pk;
+				bool eff_nn = def.not_null || def.primary_key || def.identity || in_table_pk;
 				if (eff_nn && def.default_kind == "null")
 					throw BinderException("DDL NOT NULL column cannot have NULL default");
-				extra += eff_nn ? " NOT NULL" : " NULL";
-				if (!def.default_kind.empty())
-					extra += " DEFAULT (" + DefaultLiteralSQL(def.default_kind, def.default_value) + ")";
+				if (def.identity) {
+					extra += " IDENTITY(1,1) NOT NULL";
+				} else {
+					extra += eff_nn ? " NOT NULL" : " NULL";
+					if (!def.default_kind.empty())
+						extra += " DEFAULT (" + DefaultLiteralSQL(def.default_kind, def.default_value) + ")";
+				}
 				if (def.primary_key)
 					extra += " PRIMARY KEY";
 				if (def.unique)
@@ -583,22 +882,47 @@ struct DDLIntent {
 			d.columns.push_back(Quote(def.name) + " " + def.native_type + extra);
 			d.column_defs.push_back(std::move(def));
 		}
+		if (identity_count > 1)
+			throw BinderException("DDL table can have at most one identity column");
+		if (inline_pk_count > 1 || (inline_pk_count > 0 && !d.table_pk_columns.empty()))
+			throw BinderException("DDL table can have at most one primary key");
 		for (auto &k : keys) {
 			auto n = Text(k);
 			if (!Name(n) || std::find(d.keys.begin(), d.keys.end(), n) != d.keys.end())
 				throw BinderException("DDL index key is invalid");
 			d.keys.push_back(n);
 		}
+		if (v6_has_key_orders) {
+			if (fields[idx + 2].type().id() != LogicalTypeId::LIST)
+				throw BinderException("DDL key_orders is invalid");
+			const auto &ko_items = ListValue::GetChildren(fields[idx + 2]);
+			if (ko_items.size() > 32)
+				throw BinderException("DDL key_orders bound exceeded");
+			for (const auto &item : ko_items) {
+				auto ko = Text(item);
+				if (ko != "asc" && ko != "desc")
+					throw BinderException("DDL key_orders entry is invalid");
+				d.key_orders.push_back(std::move(ko));
+			}
+		}
+		if (d.action != "create_index" && d.action != "create_unique_index") {
+			if (!d.key_orders.empty())
+				throw BinderException("DDL key_orders is only valid for index creation");
+		} else if (!d.key_orders.empty() && d.key_orders.size() != d.keys.size()) {
+			throw BinderException("DDL key_orders length must match keys length");
+		}
 		const auto target = Quote(d.schema) + "." + Quote(d.name);
 		if (d.action == "create_table") {
-			if (d.columns.empty() || !d.keys.empty() || !d.index.empty() || !d.owner.empty())
+			if (d.columns.empty() || !d.keys.empty() || !d.key_orders.empty() || !d.index.empty() ||
+			    !d.owner.empty() || !d.query_sql.empty())
 				throw BinderException("DDL create table options are invalid");
 			vector<string> defs = d.columns;
 			defs.insert(defs.end(), d.constraints.begin(), d.constraints.end());
 			d.sql = "CREATE TABLE " + target + " (" + StringUtil::Join(defs, ",") + ")";
 		} else if (d.action == "create_table_as") {
-			if (!d.columns.empty() || !d.constraints.empty() || !d.keys.empty() || !d.index.empty() ||
-			    !d.owner.empty() || !d.new_name.empty() || !d.column_name.empty() || d.query_sql.empty())
+			if (!d.columns.empty() || !d.constraints.empty() || !d.keys.empty() || !d.key_orders.empty() ||
+			    !d.index.empty() || !d.owner.empty() || !d.new_name.empty() || !d.column_name.empty() ||
+			    d.query_sql.empty())
 				throw BinderException("DDL create table as options are invalid");
 			d.sql = "SELECT * INTO " + target + " FROM (" + d.query_sql + ") AS _fqe_ctas";
 		} else if (d.action == "drop_table") {
@@ -606,11 +930,18 @@ struct DDLIntent {
 				throw BinderException("DDL drop table options are invalid");
 			d.sql = "DROP TABLE " + target;
 		} else if (d.action == "create_index" || d.action == "create_unique_index") {
-			if (!d.columns.empty() || d.keys.empty() || d.index.empty() || !d.owner.empty())
+			if (!d.columns.empty() || !d.constraints.empty() || !d.query_sql.empty() || d.keys.empty() ||
+			    d.index.empty() || !d.owner.empty() || !d.new_name.empty() || !d.column_name.empty())
 				throw BinderException("DDL create index options are invalid");
 			vector<string> ks;
-			for (auto &k : d.keys)
-				ks.push_back(Quote(k));
+			ks.reserve(d.keys.size());
+			for (idx_t k_idx = 0; k_idx < d.keys.size(); k_idx++) {
+				string part = Quote(d.keys[k_idx]);
+				if (k_idx < d.key_orders.size() && d.key_orders[k_idx] == "desc") {
+					part += " DESC";
+				}
+				ks.push_back(std::move(part));
+			}
 			d.sql = string(d.action == "create_unique_index" ? "CREATE UNIQUE NONCLUSTERED INDEX "
 			                                                 : "CREATE NONCLUSTERED INDEX ") +
 			        Quote(d.index) + " ON " + target + " (" + StringUtil::Join(ks, ",") + ")";
@@ -626,7 +957,8 @@ struct DDLIntent {
 			d.sql = "EXEC sys.sp_rename @objname=" + NLiteral(target) + ",@newname=" + NLiteral(d.new_name) +
 			        ",@objtype=N'OBJECT'";
 		} else if (d.action == "add_column") {
-			if (d.columns.size() != 1 || !d.keys.empty() || !d.index.empty() || !d.owner.empty())
+			if (d.columns.size() != 1 || !d.constraints.empty() || !d.keys.empty() || !d.key_orders.empty() ||
+			    !d.index.empty() || !d.owner.empty() || !d.query_sql.empty())
 				throw BinderException("DDL add column options are invalid");
 			d.sql = "ALTER TABLE " + target + " ADD " + d.columns[0];
 		} else if (d.action == "drop_column") {
@@ -663,6 +995,23 @@ struct DDLIntent {
 				throw BinderException("DDL drop schema options are invalid");
 			d.sql = "DROP SCHEMA " + Quote(d.name);
 		} else if (d.action == "set_default") {
+			if (d.contract_version == 6) {
+				if (d.column_defs.size() != 1 || !d.constraints.empty() || !d.keys.empty() || !d.key_orders.empty() ||
+				    !d.index.empty() || !d.owner.empty() || !d.new_name.empty() || !d.query_sql.empty())
+					throw BinderException("DDL set_default options are invalid");
+				const auto &col = d.column_defs[0];
+				if (col.primary_key || col.unique || col.identity)
+					throw BinderException("DDL set_default column modifiers are invalid");
+				if (d.column_name.empty()) {
+					d.column_name = col.name;
+				} else if (col.name != d.column_name) {
+					throw BinderException("DDL set_default column mismatch");
+				}
+				d.default_kind = col.default_kind;
+				d.default_value = col.default_value;
+			} else if (!d.column_defs.empty()) {
+				throw BinderException("DDL set_default options are invalid");
+			}
 			if (d.column_name.empty())
 				throw BinderException("DDL default column is missing");
 			d.sql = "ALTER TABLE " + target + " ADD DEFAULT (" +
@@ -672,38 +1021,21 @@ struct DDLIntent {
 				throw BinderException("DDL column is missing");
 			// Generated dynamically from sys.default_constraints / sys.columns inside tx.
 		} else if (d.action == "add_constraint") {
-			if (!Name(d.constraint_name))
-				throw BinderException("DDL constraint name is invalid");
-			string clause;
-			if (d.constraint_kind == "primary_key" || d.constraint_kind == "unique") {
-				if (d.constraint_keys.empty() || d.constraint_keys.size() > 32)
-					throw BinderException("DDL constraint keys are invalid");
-				vector<string> ks;
-				for (auto &k : d.constraint_keys)
-					ks.push_back(Quote(k));
-				clause = string(d.constraint_kind == "primary_key" ? "PRIMARY KEY (" : "UNIQUE (") +
-				         StringUtil::Join(ks, ",") + ")";
-			} else if (d.constraint_kind == "foreign_key") {
-				if (d.constraint_keys.empty() || d.constraint_keys.size() != d.reference_keys.size() ||
-				    !Name(d.reference_schema) || !Name(d.reference_table))
-					throw BinderException("DDL foreign key options are invalid");
-				vector<string> ck, rk;
-				for (auto &k : d.constraint_keys)
-					ck.push_back(Quote(k));
-				for (auto &k : d.reference_keys)
-					rk.push_back(Quote(k));
-				clause = "FOREIGN KEY (" + StringUtil::Join(ck, ",") + ") REFERENCES " + Quote(d.reference_schema) +
-				         "." + Quote(d.reference_table) + " (" + StringUtil::Join(rk, ",") + ")";
-			} else if (d.constraint_kind == "check") {
-				if (!Name(d.check_column) || !SimpleIntLiteral(d.check_value) ||
-				    (d.check_operator != "=" && d.check_operator != "<>" && d.check_operator != "<" &&
-				     d.check_operator != ">" && d.check_operator != "<=" && d.check_operator != ">="))
-					throw BinderException("DDL check constraint is unsupported");
-				clause = "CHECK (" + Quote(d.check_column) + " " + d.check_operator + " " + d.check_value + ")";
+			if (d.contract_version == 6) {
+				if (d.constraints.size() != 1 || !d.columns.empty() || !d.keys.empty() || !d.key_orders.empty() ||
+				    !d.index.empty() || !d.owner.empty() || !d.new_name.empty() || !d.column_name.empty() ||
+				    !d.query_sql.empty())
+					throw BinderException("DDL add_constraint options are invalid");
+				d.sql = "ALTER TABLE " + target + " ADD " + d.constraints[0];
 			} else {
-				throw BinderException("DDL constraint kind is unsupported");
+				if (!Name(d.constraint_name))
+					throw BinderException("DDL constraint name is invalid");
+				auto clause = constraint_clause(d.constraint_kind, d.constraint_keys, d.reference_schema,
+				                                d.reference_table, d.reference_keys, d.check_column,
+				                                d.check_operator, d.check_value, d.fk_on_delete, d.fk_on_update,
+				                                d.check_nodes);
+				d.sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Quote(d.constraint_name) + " " + clause;
 			}
-			d.sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Quote(d.constraint_name) + " " + clause;
 		} else if (d.action == "drop_constraint") {
 			if (!Name(d.constraint_name))
 				throw BinderException("DDL constraint name is invalid");
@@ -1555,6 +1887,7 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 			const auto &target_col = i.column_defs[0];
 			bool widened = false;
 			string collate_clause;
+			string target_type_sql = target_col.native_type;
 			if (ty == "smallint" && (target_col.type == "integer" || target_col.type == "bigint")) {
 				widened = true;
 			} else if (ty == "int" && target_col.type == "bigint") {
@@ -1573,6 +1906,14 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 						}
 					}
 				}
+			} else if (ty == "varchar" && target_col.type == "varchar") {
+				if (max_len > 0 && target_col.length > max_len && target_col.length <= 4000) {
+					widened = true;
+					target_type_sql = "VARCHAR(" + std::to_string(target_col.length) + ")";
+					if (!collation.empty()) {
+						collate_clause = " COLLATE " + SafeSQLServerCollation(collation);
+					}
+				}
 			} else if (ty == "time" && target_col.type == "time") {
 				widened = target_col.precision > scale && target_col.precision <= 6;
 			} else if (ty == "datetime2" && target_col.type == "timestamp") {
@@ -1587,7 +1928,7 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 			const string df_def = r[11];
 			const bool df_sys_named = r[12] != "0";
 			const string alter_col_sql = "ALTER TABLE " + target + " ALTER COLUMN " + Quote(i.column_name) + " " +
-			                             target_col.native_type + collate_clause + (nullable ? " NULL" : " NOT NULL");
+			                             target_type_sql + collate_clause + (nullable ? " NULL" : " NOT NULL");
 			if (!df_name.empty()) {
 				if (df_def.empty()) {
 					RejectDDL("0A000", "source_definition",

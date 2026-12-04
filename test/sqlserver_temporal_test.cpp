@@ -3,6 +3,7 @@
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "odbc_filter_pushdown.hpp"
@@ -130,6 +131,57 @@ int main() {
 		Require(res.unpushed_filter_columns.size() == 2 && res.unpushed_filter_columns[0] == 1 &&
 		            res.unpushed_filter_columns[1] == 2,
 		        "unpushed columns recorded cleanly (OR falls back whole column; optional safely omitted)");
+	}
+	{
+		vector<column_t> col_ids {0};
+		vector<string> names {"dt_ok"};
+		vector<string> remote_types {"datetime"};
+		auto make_is_null_expr = []() {
+			return ExpressionFilter::CreateNullCheckExpression(
+			    make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0ULL), ExpressionType::OPERATOR_IS_NULL);
+		};
+		auto make_dynamic_expr = [&]() {
+			auto df = make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_LESSTHAN, ts_dt_ok);
+			return CreateDynamicFilterExpression(std::move(df), LogicalType::TIMESTAMP);
+		};
+
+		// 4b. CONJUNCTION_AND([Constant, Optional(OR([IsNull, Dynamic]))]) emits Constant only
+		{
+			TableFilterSet fs;
+			auto or_expr = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, make_is_null_expr(),
+			                                                     make_dynamic_expr());
+			auto opt_expr = CreateOptionalFilterExpression(std::move(or_expr), LogicalType::TIMESTAMP);
+			auto const_filter = ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, ts_dt_ok);
+			auto and_expr = make_uniq<BoundConjunctionExpression>(
+			    ExpressionType::CONJUNCTION_AND, std::move(const_filter->expr), std::move(opt_expr));
+			fs.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(and_expr)));
+			auto res = ODBCFilterPushdown::TransformFiltersWithFallback(col_ids, &fs, names, remote_types);
+			Require(res.where_clause == "([dt_ok] = CONVERT(datetime, '2026-01-02T03:04:05.123', 126))",
+			        "AND with Optional(OR(IS NULL, Dynamic)) must push mandatory constant only");
+			Require(res.unpushed_filter_columns.empty(), "optional DESC TopN hint must not mark column unpushed");
+		}
+		// 4c. Standalone Optional(OR([IsNull, Dynamic])) -> empty where_clause & empty unpushed_filter_columns
+		{
+			TableFilterSet fs;
+			auto or_expr = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, make_is_null_expr(),
+			                                                     make_dynamic_expr());
+			auto opt_expr = CreateOptionalFilterExpression(std::move(or_expr), LogicalType::TIMESTAMP);
+			fs.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(opt_expr)));
+			auto res = ODBCFilterPushdown::TransformFiltersWithFallback(col_ids, &fs, names, remote_types);
+			Require(res.where_clause.empty() && res.unpushed_filter_columns.empty(),
+			        "standalone Optional(OR(IS NULL, Dynamic)) must be safely omitted");
+		}
+		// 4d. Bare CONJUNCTION_OR([IsNull, Dynamic]) -> unpushed fallback (never IS NULL alone)
+		{
+			TableFilterSet fs;
+			auto or_expr = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, make_is_null_expr(),
+			                                                     make_dynamic_expr());
+			fs.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(or_expr)));
+			auto res = ODBCFilterPushdown::TransformFiltersWithFallback(col_ids, &fs, names, remote_types);
+			Require(res.where_clause.empty() && res.unpushed_filter_columns.size() == 1 &&
+			            res.unpushed_filter_columns[0] == 0,
+			        "bare OR(IS NULL, Dynamic) must fall back cleanly instead of emitting partial IS NULL");
+		}
 	}
 
 	// 5. ODBCParameter bindings & guards

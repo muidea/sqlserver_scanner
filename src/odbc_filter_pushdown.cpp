@@ -25,6 +25,7 @@ static bool TryCreateConjunctionExpr(const string &column_name, const string &re
 		}
 		if (part.empty()) {
 			if (op == "OR") {
+				// Dropping one branch of an OR would falsely discard rows matching the omitted branch.
 				out.clear();
 				return false;
 			}
