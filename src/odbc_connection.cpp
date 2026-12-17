@@ -1,4 +1,5 @@
 #include "query_odbc_source_error.hpp"
+#include "odbc_cancel_guard.hpp"
 #include "odbc_connection.hpp"
 
 #include "duckdb/common/helper.hpp"
@@ -85,7 +86,8 @@ void ODBCConnection::ResetSessionTemporalSettings() {
 }
 
 idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Value> params, bool streaming,
-                                  uint32_t timeout_seconds) {
+                                  bool has_deadline, std::chrono::steady_clock::time_point deadline,
+                                  ClientContext *context) {
 	if (ODBCConnection::DebugPrintQueries()) {
 		Printer::Print(query + "\n");
 	}
@@ -103,11 +105,15 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		}
 
 		try {
+			ODBCStatementCancelGuard cancel_guard(context, hstmt, has_deadline, deadline);
+			cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
 			retcode = SQLExecDirectWithFallback(hstmt, query);
 			// FreeTDS returns SQL_NO_DATA for SET statements and 0-row DML without diagnostics.
 			if (!SQL_SUCCEEDED(retcode) && retcode != SQL_NO_DATA) {
+				cancel_guard.ThrowIfInterrupted();
 				ThrowQueryODBCError(SQL_HANDLE_STMT, hstmt, GetConn(), "source_execute", query);
 			}
+			cancel_guard.ThrowIfInterruptedOrTimedOut("source_execute");
 		} catch (const std::exception &) {
 			// 确保语句句柄被清理
 			if (hstmt != SQL_NULL_HSTMT) {
@@ -124,13 +130,28 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	// 对于预编译语句接口，调用者负责清理语句句柄
 	// 我们只需要确保在失败时抛出适当的异常
 
-	if (timeout_seconds > 0) {
+	if (context && context->IsInterrupted()) {
+		throw InterruptException();
+	}
+	if (has_deadline) {
+		auto now = std::chrono::steady_clock::now();
+		if (now >= deadline) {
+			throw IOException("ODBC query timed out during source_prepare");
+		}
+		auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+		uint32_t remaining_seconds = static_cast<uint32_t>((remaining_ms + 999) / 1000);
+		if (remaining_seconds < 1) {
+			remaining_seconds = 1;
+		}
 		retcode = SQLSetStmtAttr(stmt, SQL_ATTR_QUERY_TIMEOUT,
-		                         reinterpret_cast<SQLPOINTER>(static_cast<uintptr_t>(timeout_seconds)), 0);
+		                         reinterpret_cast<SQLPOINTER>(static_cast<uintptr_t>(remaining_seconds)), 0);
 		if (!SQL_SUCCEEDED(retcode)) {
 			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_prepare", query);
 		}
 	}
+
+	ODBCStatementCancelGuard cancel_guard(context, stmt, has_deadline, deadline);
+	cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
 
 	// FreeTDS has a cursor-state bug for prepared statements that return
 	// several variable-width columns (the next execution can expose values
@@ -139,15 +160,18 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	if (params.empty()) {
 		retcode = SQLExecDirectWithFallback(stmt, query);
 		if (retcode == SQL_NO_DATA) {
+			cancel_guard.ThrowIfInterruptedOrTimedOut("source_execute");
 			return 0;
 		}
 	} else {
 		retcode = SQLPrepareWithFallback(stmt, query);
 	}
 	if (!SQL_SUCCEEDED(retcode)) {
+		cancel_guard.ThrowIfInterrupted();
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), params.empty() ? "source_execute" : "source_prepare",
 		                    query);
 	}
+	cancel_guard.ThrowIfInterruptedOrTimedOut(params.empty() ? "source_execute" : "source_prepare");
 
 	vector<ODBCParameter> odbc_params;
 	if (params.empty()) {
@@ -161,12 +185,14 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		if (SQL_SUCCEEDED(col_ret) && num_cols > 0) {
 			affected_rows = -1;
 		}
+		cancel_guard.ThrowIfInterruptedOrTimedOut("source_execute");
 		return affected_rows >= 0 ? static_cast<idx_t>(affected_rows) : static_cast<idx_t>(-1);
 	}
 	if (params.size() > 0) {
 		SQLSMALLINT param_count;
 		retcode = SQLNumParams(stmt, &param_count);
 		if (!SQL_SUCCEEDED(retcode)) {
+			cancel_guard.ThrowIfInterrupted();
 			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_describe", query);
 		}
 
@@ -183,6 +209,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 			ODBCParameter &mp_ref = odbc_params.back();
 			SQLRETURN bind_ret = mp_ref.BindParameter(stmt, odbc_params.size());
 			if (!SQL_SUCCEEDED(bind_ret)) {
+				cancel_guard.ThrowIfInterrupted();
 				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_bind", query);
 			}
 		}
@@ -190,11 +217,14 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 
 	retcode = SQLExecute(stmt);
 	if (retcode == SQL_NO_DATA) {
+		cancel_guard.ThrowIfInterruptedOrTimedOut("source_execute");
 		return 0;
 	}
 	if (!SQL_SUCCEEDED(retcode)) {
+		cancel_guard.ThrowIfInterrupted();
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_execute", query);
 	}
+	cancel_guard.ThrowIfInterruptedOrTimedOut("source_execute");
 
 	SQLLEN affected_rows = 0;
 	retcode = SQLRowCount(stmt, &affected_rows);
@@ -213,6 +243,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		// This is a SELECT query, force affected_rows to -1
 		affected_rows = -1;
 	}
+	cancel_guard.ThrowIfInterruptedOrTimedOut("source_execute");
 
 	// Return -1 for SELECT queries (no affected rows), otherwise return the actual count
 	return affected_rows >= 0 ? static_cast<idx_t>(affected_rows) : static_cast<idx_t>(-1);
@@ -220,7 +251,8 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 
 unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector<Value> params,
                                                      ODBCResultStreaming streaming,
-                                                     ODBCConnectorInterface con_interface, uint32_t timeout_seconds) {
+                                                     ODBCConnectorInterface con_interface, uint32_t timeout_seconds,
+                                                     ClientContext *context) {
 
 	// 检查连接是否繁忙
 	bool expected = false;
@@ -259,10 +291,13 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 
 	bool result_streaming = streaming == ODBCResultStreaming::ALLOW_STREAMING;
 	bool basic_interface = con_interface == ODBCConnectorInterface::BASIC;
+	const bool has_deadline = timeout_seconds > 0;
+	const auto deadline = has_deadline ? (std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds))
+	                                   : std::chrono::steady_clock::time_point {};
 
 	if (basic_interface) {
 		try {
-			ODBCExecute(nullptr, query, params, result_streaming, timeout_seconds);
+			ODBCExecute(nullptr, query, params, result_streaming, has_deadline, deadline, context);
 		} catch (...) {
 			ReleaseConnection();
 			throw;
@@ -282,7 +317,7 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 
 	idx_t affected_rows = 0;
 	try {
-		affected_rows = ODBCExecute(hstmt, query, params, result_streaming, timeout_seconds);
+		affected_rows = ODBCExecute(hstmt, query, params, result_streaming, has_deadline, deadline, context);
 	} catch (const std::exception &) {
 		// 执行失败，清理语句句柄
 		if (hstmt != SQL_NULL_HSTMT) {
@@ -307,8 +342,15 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 	}
 
 	try {
+		if (context && context->IsInterrupted()) {
+			throw InterruptException();
+		}
+		if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
+			throw IOException("ODBC query timed out during source_describe");
+		}
 		auto result = make_uniq<ODBCResult>(query, ODBCStatementPtr(hstmt, ODBCStatementDelete), type_config,
-		                                    affected_rows, num_cols, shared_from_this(), streaming);
+		                                    affected_rows, num_cols, shared_from_this(), streaming, context,
+		                                    has_deadline, deadline);
 		return result;
 	} catch (const std::exception &e) {
 		// ODBCStatementPtr already owns and releases hstmt if construction
@@ -319,21 +361,23 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 	}
 }
 
-unique_ptr<ODBCResult> ODBCConnection::Query(const string &query, ODBCResultStreaming streaming) {
-	return Query(query, vector<Value>(), streaming);
+unique_ptr<ODBCResult> ODBCConnection::Query(const string &query, ODBCResultStreaming streaming,
+                                             ClientContext *context) {
+	return Query(query, vector<Value>(), streaming, context);
 }
 
-unique_ptr<ODBCResult> ODBCConnection::Query(const string &query, vector<Value> params, ODBCResultStreaming streaming) {
-	return QueryInternal(query, params, streaming, ODBCConnectorInterface::PREPARED_STATEMENT);
+unique_ptr<ODBCResult> ODBCConnection::Query(const string &query, vector<Value> params, ODBCResultStreaming streaming,
+                                             ClientContext *context) {
+	return QueryInternal(query, params, streaming, ODBCConnectorInterface::PREPARED_STATEMENT, 0, context);
 }
 
 unique_ptr<ODBCResult> ODBCConnection::QueryWithTimeout(const string &query, ODBCResultStreaming streaming,
-                                                        uint32_t timeout_seconds) {
+                                                        uint32_t timeout_seconds, ClientContext *context) {
 	if (timeout_seconds == 0) {
 		throw InvalidInputException("ODBC query timeout must be greater than zero");
 	}
-	return QueryInternal(query, vector<Value>(), streaming, ODBCConnectorInterface::PREPARED_STATEMENT,
-	                     timeout_seconds);
+	return QueryInternal(query, vector<Value>(), streaming, ODBCConnectorInterface::PREPARED_STATEMENT, timeout_seconds,
+	                     context);
 }
 
 void ODBCConnection::Execute(const string &query) {
