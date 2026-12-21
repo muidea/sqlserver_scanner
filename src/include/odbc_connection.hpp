@@ -68,6 +68,8 @@ public:
 	                             ClientContext *context = nullptr);
 	unique_ptr<ODBCResult> QueryWithTimeout(const string &query, ODBCResultStreaming streaming,
 	                                        uint32_t timeout_seconds, ClientContext *context = nullptr);
+	void DescribeQuery(const string &query, vector<string> &names, vector<LogicalType> &types,
+	                   ClientContext *context = nullptr);
 
 	bool IsOpen();
 	void Close();

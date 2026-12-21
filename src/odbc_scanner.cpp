@@ -1,5 +1,6 @@
 #include "duckdb.hpp"
 #include "odbc_scanner.hpp"
+#include "fqe_fetch_metrics.hpp"
 #include "odbc_utils.hpp"
 #include "odbc_filter_pushdown.hpp"
 #include "storage/odbc_catalog.hpp"
@@ -195,6 +196,7 @@ static void ODBCScan(ClientContext &context, TableFunctionInput &data, DataChunk
 			output.SetCardinality(0);
 			return;
 		}
+		FQERecordFetchMetrics(context, "fqe_sqlserver_fetch_metrics", res_chunk);
 
 		// 没有列的结果集，设置输出为空
 		if (res_chunk.ColumnCount() == 0) {
@@ -440,6 +442,14 @@ static unique_ptr<FunctionData> ODBCQueryBind(ClientContext &context, TableFunct
 		params = StructValue::GetChildren(struct_val);
 	}
 
+	if (params.empty()) {
+		transaction.GetConnection().DescribeQuery(sql, names, return_types, &context);
+		if (return_types.empty()) {
+			throw InvalidInputException("Failed to fetch return types for query '%s'", sql);
+		}
+		return make_uniq<ODBCQueryBindData>(catalog, nullptr, std::move(sql));
+	}
+
 	auto result = transaction.GetConnection().Query(sql, std::move(params), ODBCResultStreaming::FORCE_MATERIALIZATION,
 	                                                &context);
 	for (auto &field : result->Fields()) {
@@ -460,8 +470,10 @@ static unique_ptr<GlobalTableFunctionState> ODBCQueryInitGlobalState(ClientConte
 		odbc_result = std::move(bind_data.result);
 	} else {
 		auto &transaction = ODBCTransaction::Get(context, bind_data.catalog);
-		odbc_result =
-		    transaction.GetConnection().Query(bind_data.query, ODBCResultStreaming::FORCE_MATERIALIZATION, &context);
+		auto streaming = bind_data.streaming == ODBCResultStreaming::ALLOW_STREAMING
+		                     ? ODBCResultStreaming::ALLOW_STREAMING
+		                     : ODBCResultStreaming::FORCE_MATERIALIZATION;
+		odbc_result = transaction.GetConnection().Query(bind_data.query, streaming, &context);
 	}
 
 	return make_uniq<ODBCGlobalState>(std::move(odbc_result));
