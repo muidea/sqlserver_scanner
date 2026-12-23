@@ -431,7 +431,7 @@ SQLHDBC ODBCUtils::Connect(const string &dsn, SQLHENV &out_env) {
 	}
 
 	if (!SQL_SUCCEEDED(ret)) {
-		auto source = ReadGuardedODBCSourceError(SQL_HANDLE_DBC, dbc, "");
+		auto source = ReadGuardedODBCSourceError(SQL_HANDLE_DBC, dbc, "sqlserver");
 		SQLFreeHandle(SQL_HANDLE_DBC, dbc);
 		SQLFreeHandle(SQL_HANDLE_ENV, env);
 		if (!source.message.empty())

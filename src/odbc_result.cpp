@@ -139,7 +139,7 @@ static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, con
 	SQLRETURN retcode = SQLNumResultCols(stmt, &num_cols);
 
 	if (!SQL_SUCCEEDED(retcode)) {
-		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query);
+		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query, "sqlserver");
 	}
 	if (num_cols == 0) {
 		return fields;
@@ -158,7 +158,7 @@ static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, con
 		                         &decimal_digits, &nullable);
 
 		if (!SQL_SUCCEEDED(retcode)) {
-			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query);
+			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query, "sqlserver");
 		}
 
 		string type_name;
@@ -227,7 +227,7 @@ static void InitBinds(vector<ODBCField> &fields, SQLHSTMT stmt, SQLHDBC source_c
 		    SQLBindCol(stmt, i + 1, f.c_type, f.bind_buffer.data(), f.bind_buffer.size(), &f.bind_length);
 
 		if (!SQL_SUCCEEDED(retcode)) {
-			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_bind", query);
+			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_bind", query, "sqlserver");
 		}
 	}
 }
@@ -273,7 +273,7 @@ static void ReadUnboundVariableData(vector<ODBCField> &fields, SQLHSTMT stmt, co
 				break;
 			}
 			if (!SQL_SUCCEEDED(retcode)) {
-				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_fetch", query);
+				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_fetch", query, "sqlserver");
 			}
 			size_t payload = 0;
 			if (field.c_type == SQL_C_BINARY) {
@@ -516,7 +516,7 @@ void ODBCResult::HandleTruncatedData() {
 				f.bind_length = static_cast<SQLLEN>(total_len);
 			} else {
 				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC,
-				                    "source_fetch", query);
+				                    "source_fetch", query, "sqlserver");
 			}
 		} else {
 			// Non-character types: just resize and re-bind for next fetch
@@ -525,7 +525,7 @@ void ODBCResult::HandleTruncatedData() {
 			                         static_cast<SQLLEN>(f.bind_buffer.size()), &f.bind_length);
 			if (!SQL_SUCCEEDED(status)) {
 				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC,
-				                    "source_bind", query);
+				                    "source_bind", query, "sqlserver");
 			}
 		}
 	}
@@ -597,7 +597,7 @@ bool ODBCResult::FetchNext() {
 
 	if (retcode == SQL_ERROR) {
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC,
-		                    "source_fetch", query);
+		                    "source_fetch", query, "sqlserver");
 	}
 
 	if (retcode == SQL_NO_DATA) {
