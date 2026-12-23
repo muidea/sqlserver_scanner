@@ -1,5 +1,6 @@
 #include "storage/odbc_schema_set.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "storage/odbc_catalog.hpp"
@@ -24,6 +25,9 @@ ODBCSchemaSet::ODBCSchemaSet(Catalog &catalog) : ODBCCatalogSet(catalog) {
 }
 
 void ODBCSchemaSet::LoadEntries(ClientContext &context) {
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
 	auto &transaction = ODBCTransaction::Get(context, catalog);
 	vector<string> schema_names;
 	try {
@@ -38,7 +42,12 @@ ORDER BY name
 				schema_names.push_back(std::move(schema_name));
 			}
 		}
-	} catch (...) {
+	} catch (const InterruptException &) {
+		throw;
+	} catch (const Exception &ex) {
+		if (ErrorData(ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+			throw;
+		}
 		try {
 			auto result = transaction.Query(R"(
 SELECT SCHEMA_NAME
@@ -51,7 +60,43 @@ ORDER BY SCHEMA_NAME
 					schema_names.push_back(std::move(schema_name));
 				}
 			}
+		} catch (const InterruptException &) {
+			throw;
+		} catch (const Exception &inner_ex) {
+			if (ErrorData(inner_ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+				throw;
+			}
 		} catch (...) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
+		}
+	} catch (...) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		try {
+			auto result = transaction.Query(R"(
+SELECT SCHEMA_NAME
+FROM INFORMATION_SCHEMA.SCHEMATA
+ORDER BY SCHEMA_NAME
+)");
+			while (result->Next()) {
+				auto schema_name = NormalizeSchemaName(result->GetString(0));
+				if (!schema_name.empty() && !ODBCSchemaIsInternal(schema_name)) {
+					schema_names.push_back(std::move(schema_name));
+				}
+			}
+		} catch (const InterruptException &) {
+			throw;
+		} catch (const Exception &inner_ex) {
+			if (ErrorData(inner_ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+				throw;
+			}
+		} catch (...) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
 		}
 	}
 

@@ -136,7 +136,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	if (has_deadline) {
 		auto now = std::chrono::steady_clock::now();
 		if (now >= deadline) {
-			throw IOException("ODBC query timed out during source_prepare");
+			throw Exception(ExceptionType::INTERRUPT, "ODBC query timed out during source_prepare");
 		}
 		auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
 		uint32_t remaining_seconds = static_cast<uint32_t>((remaining_ms + 999) / 1000);

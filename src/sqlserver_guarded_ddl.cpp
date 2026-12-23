@@ -1871,7 +1871,7 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 				RejectDDL("42P01", "source_definition", "target table does not exist");
 			}
 			auto col_rows = s.Rows(
-			    "SELECT COALESCE(dc.name,'') FROM sys.columns c "
+			    "SELECT COALESCE(dc.name,''), CONVERT(varchar(5), c.is_nullable) FROM sys.columns c "
 			    "LEFT JOIN sys.default_constraints dc ON dc.object_id=c.default_object_id "
 			    "WHERE c.object_id=" +
 			    obj_id + " AND c.name=" + Literal(i.column_name));
@@ -1879,6 +1879,7 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 				RejectDDL("42703", "source_definition", "column does not exist");
 			}
 			string existing_df = col_rows[0][0];
+			bool is_nullable = col_rows[0][1] == "1";
 			if (i.action == "drop_default") {
 				if (existing_df.empty()) {
 					no_op_commit = true;
@@ -1886,6 +1887,9 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 					native_sql = "ALTER TABLE " + target + " DROP CONSTRAINT " + Identifier(existing_df);
 				}
 			} else {
+				if (!is_nullable && i.default_kind == "null") {
+					RejectDDL("0A000", "source_definition", "cannot set NULL default on NOT NULL column");
+				}
 				string lit = FormatSQLServerDefault(i.default_kind, i.default_value);
 				if (!existing_df.empty()) {
 					native_sql = "ALTER TABLE " + target + " DROP CONSTRAINT " + Identifier(existing_df) + ";";
