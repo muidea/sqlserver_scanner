@@ -94,8 +94,8 @@ inline void FQEFetchMetricsScan(ClientContext &context, TableFunctionInput &inpu
 			bytes = static_cast<int64_t>(state->bytes_fetched.load(std::memory_order_relaxed));
 		}
 	}
-	output.SetValue(0, 0, Value::BIGINT(rows));
-	output.SetValue(1, 0, Value::BIGINT(bytes));
+	output.data[0].SetValue(0, Value::BIGINT(rows));
+	output.data[1].SetValue(0, Value::BIGINT(bytes));
 	output.SetChildCardinality(1);
 }
 
@@ -105,7 +105,7 @@ inline unique_ptr<GlobalTableFunctionState> FQEFetchMetricsInit(ClientContext &,
 
 inline void RegisterFQEFetchMetricsFunction(ExtensionLoader &loader, const string &fn_name,
                                             table_function_bind_t bind_fn) {
-	TableFunction fn(fn_name, {}, FQEFetchMetricsScan, bind_fn, FQEFetchMetricsInit);
+	TableFunction fn(Identifier(fn_name), {}, FQEFetchMetricsScan, bind_fn, FQEFetchMetricsInit);
 	loader.RegisterFunction(std::move(fn));
 }
 
