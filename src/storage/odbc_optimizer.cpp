@@ -2,6 +2,7 @@
 #include "storage/odbc_catalog.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "odbc_filter_pushdown.hpp"
 #include "odbc_scanner.hpp"
 
@@ -37,14 +38,27 @@ void OptimizeODBCScan(unique_ptr<LogicalOperator> &op) {
 	if (op->type == LogicalOperatorType::LOGICAL_LIMIT) {
 		auto &limit = op->Cast<LogicalLimit>();
 		reference<LogicalOperator> child = *op->children[0];
+		bool safe_projections = true;
 		while (child.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto &proj = child.get().Cast<LogicalProjection>();
+			for (auto &expr : proj.expressions) {
+				if (expr->IsVolatile() || expr->CanThrow()) {
+					safe_projections = false;
+					break;
+				}
+			}
+			if (!safe_projections) {
+				break;
+			}
 			child = *child.get().children[0];
 		}
-		if (child.get().type != LogicalOperatorType::LOGICAL_GET) {
+		if (!safe_projections || child.get().type != LogicalOperatorType::LOGICAL_GET) {
+			OptimizeODBCScan(op->children[0]);
 			return;
 		}
 		auto &get = child.get().Cast<LogicalGet>();
 		if (!ODBCCatalog::IsODBCScan(get.function.name)) {
+			OptimizeODBCScan(op->children[0]);
 			return;
 		}
 		switch (limit.limit_val.Type()) {
@@ -53,6 +67,7 @@ void OptimizeODBCScan(unique_ptr<LogicalOperator> &op) {
 			break;
 		default:
 			// not a constant or unset limit
+			OptimizeODBCScan(op->children[0]);
 			return;
 		}
 		switch (limit.offset_val.Type()) {
@@ -61,10 +76,12 @@ void OptimizeODBCScan(unique_ptr<LogicalOperator> &op) {
 			break;
 		default:
 			// not a constant or unset offset
+			OptimizeODBCScan(op->children[0]);
 			return;
 		}
 		if (limit.offset_val.Type() != LimitNodeType::UNSET) {
 			// Keep OFFSET local until the supported SQL Server version is known.
+			OptimizeODBCScan(op->children[0]);
 			return;
 		}
 		auto &bind_data = get.bind_data->Cast<ODBCBindData>();
@@ -80,6 +97,7 @@ void OptimizeODBCScan(unique_ptr<LogicalOperator> &op) {
 			                                                                   bind_data.remote_type_names);
 			if (!pushdown.unpushed_filter_columns.empty()) {
 				// Keep LIMIT local when any column filter must execute in DuckDB.
+				OptimizeODBCScan(op->children[0]);
 				return;
 			}
 		}

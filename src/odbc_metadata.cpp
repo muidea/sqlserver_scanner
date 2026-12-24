@@ -139,7 +139,6 @@ static void ODBCMetadataScan(ClientContext &context, TableFunctionInput &data, D
 ODBCMetadataFunction::ODBCMetadataFunction()
     : TableFunction("sqlserver_metadata", {LogicalType::VARCHAR}, ODBCMetadataScan, ODBCMetadataBind,
                     ODBCMetadataInitGlobalState) {
-	varargs = LogicalType::VARCHAR;
 }
 
 } // namespace duckdb
