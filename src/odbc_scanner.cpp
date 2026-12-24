@@ -1,5 +1,6 @@
 #include "duckdb.hpp"
 #include "odbc_scanner.hpp"
+#include "fqe_fetch_metrics.hpp"
 #include "odbc_utils.hpp"
 #include "odbc_filter_pushdown.hpp"
 #include "storage/odbc_catalog.hpp"
@@ -126,7 +127,7 @@ static unique_ptr<GlobalTableFunctionState> ODBCInitGlobalState(ClientContext &c
 	auto &transaction = ODBCTransaction::Get(context, bind_data.table.catalog);
 	auto &con = transaction.GetConnection();
 
-	auto query_result = con.Query(select, bind_data.streaming);
+	auto query_result = con.Query(select, bind_data.streaming, &context);
 
 	// 检查查询结果是否为空
 	if (!query_result) {
@@ -184,13 +185,14 @@ static void ODBCScan(ClientContext &context, TableFunctionInput &data, DataChunk
 	}
 
 	while (true) {
-		DataChunk &res_chunk = gstate.result->NextChunk();
+		DataChunk &res_chunk = gstate.result->NextChunk(&context);
 
 		// 空结果集，设置输出为空
 		if (res_chunk.size() == 0) {
 			output.SetChildCardinality(0);
 			return;
 		}
+		FQERecordFetchMetrics(context, "fqe_sqlserver_fetch_metrics", res_chunk);
 
 		// 没有列的结果集，设置输出为空
 		if (res_chunk.ColumnCount() == 0) {
@@ -439,7 +441,20 @@ static unique_ptr<FunctionData> ODBCQueryBind(ClientContext &context, TableFunct
 		params = StructValue::GetChildren(struct_val);
 	}
 
-	auto result = transaction.GetConnection().Query(sql, std::move(params), ODBCResultStreaming::FORCE_MATERIALIZATION);
+	if (params.empty()) {
+		vector<string> desc_names;
+		transaction.GetConnection().DescribeQuery(sql, desc_names, return_types, &context);
+		for (auto &col_name : desc_names) {
+			names.emplace_back(col_name);
+		}
+		if (return_types.empty()) {
+			throw InvalidInputException("Failed to fetch return types for query '%s'", sql);
+		}
+		return make_uniq<ODBCQueryBindData>(catalog, nullptr, std::move(sql));
+	}
+
+	auto result = transaction.GetConnection().Query(sql, std::move(params), ODBCResultStreaming::FORCE_MATERIALIZATION,
+	                                                &context);
 	for (auto &field : result->Fields()) {
 		names.emplace_back(field.name);
 		return_types.push_back(field.duckdb_type);
@@ -458,7 +473,10 @@ static unique_ptr<GlobalTableFunctionState> ODBCQueryInitGlobalState(ClientConte
 		odbc_result = std::move(bind_data.result);
 	} else {
 		auto &transaction = ODBCTransaction::Get(context, bind_data.catalog);
-		odbc_result = transaction.GetConnection().Query(bind_data.query, ODBCResultStreaming::FORCE_MATERIALIZATION);
+		auto streaming = bind_data.streaming == ODBCResultStreaming::ALLOW_STREAMING
+		                     ? ODBCResultStreaming::ALLOW_STREAMING
+		                     : ODBCResultStreaming::FORCE_MATERIALIZATION;
+		odbc_result = transaction.GetConnection().Query(bind_data.query, streaming, &context);
 	}
 
 	return make_uniq<ODBCGlobalState>(std::move(odbc_result));
@@ -615,7 +633,7 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 	if (category != "capabilities" && !odbc_catalog.TryGetCachedLegacyVersion(legacy)) {
 		auto version_result =
 		    transaction.GetConnection().Query("SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(128))",
-		                                      ODBCResultStreaming::FORCE_MATERIALIZATION);
+		                                      ODBCResultStreaming::FORCE_MATERIALIZATION, &context);
 		if (!version_result->Next()) {
 			throw InvalidInputException("SQL Server product version query returned no rows");
 		}
@@ -631,7 +649,8 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 	// The ODBC timeout expires before FQE's outer metadata deadline. This is
 	// essential: asynchronously interrupting a driver call can leave DuckDB's
 	// bind state alive after its native resources have been released.
-	auto result = transaction.GetConnection().QueryWithTimeout(sql, ODBCResultStreaming::FORCE_MATERIALIZATION, 20);
+	auto result =
+	    transaction.GetConnection().QueryWithTimeout(sql, ODBCResultStreaming::FORCE_MATERIALIZATION, 20, &context);
 	for (auto &field : result->Fields()) {
 		names.emplace_back(field.name);
 		return_types.push_back(field.duckdb_type);

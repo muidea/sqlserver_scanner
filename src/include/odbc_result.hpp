@@ -10,10 +10,13 @@
 
 #include "odbc_types.hpp"
 #include "odbc_utils.hpp"
+#include <chrono>
 #include <memory>
 
 namespace duckdb {
+class ClientContext;
 class ODBCConnection;
+class ODBCStatementCancelGuard;
 struct OwnedODBCConnection;
 
 struct ODBCField {
@@ -48,7 +51,9 @@ class ODBCResult {
 public:
 	ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBCTypeConfig type_config_p, idx_t affected_rows_p,
 	           SQLSMALLINT num_cols_p, shared_ptr<ODBCConnection> connection_p,
-	           ODBCResultStreaming streaming_p = ODBCResultStreaming::FORCE_MATERIALIZATION);
+	           ODBCResultStreaming streaming_p = ODBCResultStreaming::FORCE_MATERIALIZATION,
+	           ClientContext *context_p = nullptr, bool has_deadline_p = false,
+	           std::chrono::steady_clock::time_point deadline_p = {});
 	~ODBCResult();
 
 	string GetString(idx_t col);
@@ -56,8 +61,8 @@ public:
 	int64_t GetInt64(idx_t col);
 	bool IsNull(idx_t col);
 
-	DataChunk &NextChunk();
-	bool Next();
+	DataChunk &NextChunk(ClientContext *context = nullptr);
+	bool Next(ClientContext *context = nullptr);
 	idx_t AffectedRows();
 	const vector<ODBCField> &Fields();
 
@@ -94,7 +99,7 @@ private:
 	DataChunk &CurrentRowChunk();
 
 	// Materialized mode: read all data into cached_chunks
-	void ReadAllData();
+	void ReadAllData(ODBCStatementCancelGuard &cancel_guard);
 };
 
 } // namespace duckdb

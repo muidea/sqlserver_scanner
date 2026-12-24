@@ -1964,15 +1964,17 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 			if (obj_id.empty()) {
 				RejectDDL("42P01", "source_definition", "target table does not exist");
 			}
-			auto col_rows = s.Query("SELECT COALESCE(dc.name,'') FROM sys.columns c "
-			                        "LEFT JOIN sys.default_constraints dc ON dc.object_id=c.default_object_id "
-			                        "WHERE c.object_id=" +
-			                            obj_id + " AND c.name=?",
-			                        {i.column_name});
+			auto col_rows =
+			    s.Query("SELECT COALESCE(dc.name,''), CONVERT(varchar(5), c.is_nullable) FROM sys.columns c "
+			            "LEFT JOIN sys.default_constraints dc ON dc.object_id=c.default_object_id "
+			            "WHERE c.object_id=" +
+			                obj_id + " AND c.name=?",
+			            {i.column_name});
 			if (col_rows.size() != 1) {
 				RejectDDL("42703", "source_definition", "column does not exist");
 			}
 			string existing_df = col_rows[0][0];
+			bool is_nullable = col_rows[0][1] == "1";
 			if (i.action == "drop_default") {
 				if (existing_df.empty()) {
 					no_op_commit = true;
@@ -1980,6 +1982,9 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 					native_sql = "ALTER TABLE " + target + " DROP CONSTRAINT " + Quote(existing_df);
 				}
 			} else {
+				if (!is_nullable && i.default_kind == "null") {
+					RejectDDL("0A000", "source_definition", "cannot set NULL default on NOT NULL column");
+				}
 				native_sql.clear();
 				if (!existing_df.empty()) {
 					native_sql = "ALTER TABLE " + target + " DROP CONSTRAINT " + Quote(existing_df) + ";";
