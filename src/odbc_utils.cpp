@@ -424,7 +424,9 @@ SQLHDBC ODBCUtils::Connect(const string &dsn, SQLHENV &out_env) {
 		SQLFreeHandle(SQL_HANDLE_ENV, env);
 		if (!source.message.empty())
 			throw GuardedODBCConnectionFailure(std::move(source));
-		throw IOException("ODBC connection failed without a source diagnostic");
+		throw IOException("%s", QueryScannerMessage("sqlserver", "source_diagnostic_unavailable",
+		                                            "ODBC connection failed without a source diagnostic",
+		                                            "source_connect"));
 	}
 
 	out_env = env;

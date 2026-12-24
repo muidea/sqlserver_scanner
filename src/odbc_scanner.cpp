@@ -517,26 +517,26 @@ static string SQLServerLegacyRelationalMetadataSQL(const string &category, const
                                                    const vector<string> &tables) {
 	auto condition = SQLServerMetadataScope(schema, tables, true);
 	if (category == "columnProperties") {
-		return R"SQL(SELECT CAST(USER_NAME(t.uid) AS varchar(256)),CAST(t.name AS varchar(256)),CAST(c.name AS varchar(256)),CAST(c.colid AS varchar(20)),CAST(CASE WHEN c.isnullable=1 THEN 1 ELSE 0 END AS varchar(5)),CAST('' AS varchar(1)),CAST(0 AS varchar(5)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST(0 AS varchar(5)),CAST('' AS varchar(1)),CAST(ty.name AS varchar(256))
+		return R"SQL(SELECT CAST(USER_NAME(t.uid) AS varchar(256)),CAST(t.name AS varchar(256)),CAST(c.name AS varchar(256)),CAST(c.colid AS varchar(20)),CAST(CASE WHEN c.isnullable=1 THEN 1 ELSE 0 END AS varchar(5)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST(ty.name AS varchar(256))
 FROM sysobjects t JOIN syscolumns c ON c.id=t.id JOIN systypes ty ON ty.xusertype=c.xusertype
-WHERE t.xtype IN ('U','V'))SQL" +
+WHERE t.xtype IN ('U','V') AND OBJECTPROPERTY(t.id, 'IsMSShipped')=0)SQL" +
 		       condition + " ORDER BY 1,2,c.colid";
 	}
 	if (category == "indexes") {
-		return R"SQL(SELECT CAST(USER_NAME(t.uid) AS varchar(256)),CAST(t.name AS varchar(256)),CAST(i.id AS varchar(30))+':'+CAST(i.indid AS varchar(20)),CAST(i.name AS varchar(256)),CAST(CASE WHEN (i.status & 16)<>0 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS varchar(64)),CAST(CASE WHEN (i.status & 2)<>0 THEN 1 ELSE 0 END AS varchar(5)),CAST(CASE WHEN (i.status & 2048)<>0 THEN 1 ELSE 0 END AS varchar(5)),CAST(0 AS varchar(5)),CAST(0 AS varchar(5)),CAST('' AS varchar(1)),CAST(k.keyno AS varchar(20)),CAST(k.keyno AS varchar(20)),CAST(0 AS varchar(5)),CAST(c.name AS varchar(256)),CAST(0 AS varchar(5)),CAST(0 AS varchar(5)),CAST(0 AS varchar(5))
+		return R"SQL(SELECT CAST(USER_NAME(t.uid) AS varchar(256)),CAST(t.name AS varchar(256)),CAST(i.id AS varchar(30))+':'+CAST(i.indid AS varchar(20)),CAST(i.name AS varchar(256)),CAST(CASE WHEN (i.status & 16)<>0 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS varchar(64)),CAST(CASE WHEN (i.status & 2)<>0 THEN 1 ELSE 0 END AS varchar(5)),CAST(CASE WHEN (i.status & 2048)<>0 THEN 1 ELSE 0 END AS varchar(5)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST(k.keyno AS varchar(20)),CAST(k.keyno AS varchar(20)),CAST('' AS varchar(1)),CAST(c.name AS varchar(256)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST('' AS varchar(1))
 FROM sysindexes i JOIN sysobjects t ON t.id=i.id JOIN sysindexkeys k ON k.id=i.id AND k.indid=i.indid AND k.keyno>0 JOIN syscolumns c ON c.id=k.id AND c.colid=k.colid
-WHERE t.xtype IN ('U','V') AND i.indid>0)SQL" +
+WHERE t.xtype IN ('U','V') AND OBJECTPROPERTY(t.id, 'IsMSShipped')=0 AND i.indid>0)SQL" +
 		       condition + " ORDER BY 1,2,i.indid,k.keyno";
 	}
 	if (category == "constraints") {
-		return R"SQL(SELECT CAST(USER_NAME(t.uid) AS varchar(256)),CAST(t.name AS varchar(256)),CAST(i.id AS varchar(30))+':'+CAST(i.indid AS varchar(20)),CAST(i.name AS varchar(256)),CAST('PK' AS varchar(5)),CAST(k.keyno AS varchar(20)),CAST(c.name AS varchar(256)),CAST('' AS varchar(256)),CAST('' AS varchar(256)),CAST('' AS varchar(256)),CAST('' AS varchar(64)),CAST('' AS varchar(64)),CAST('' AS varchar(8000)),CAST(0 AS varchar(5)),CAST(0 AS varchar(5)),CAST(i.id AS varchar(30))+':'+CAST(i.indid AS varchar(20))
+		return R"SQL(SELECT CAST(USER_NAME(t.uid) AS varchar(256)),CAST(t.name AS varchar(256)),CAST(i.id AS varchar(30))+':'+CAST(i.indid AS varchar(20)),CAST(i.name AS varchar(256)),CAST('PK' AS varchar(5)),CAST(k.keyno AS varchar(20)),CAST(c.name AS varchar(256)),CAST('' AS varchar(256)),CAST('' AS varchar(256)),CAST('' AS varchar(256)),CAST('' AS varchar(64)),CAST('' AS varchar(64)),CAST('' AS varchar(8000)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST(i.id AS varchar(30))+':'+CAST(i.indid AS varchar(20))
 FROM sysindexes i JOIN sysobjects t ON t.id=i.id JOIN sysindexkeys k ON k.id=i.id AND k.indid=i.indid AND k.keyno>0 JOIN syscolumns c ON c.id=k.id AND c.colid=k.colid
-WHERE t.xtype IN ('U','V') AND i.indid>0 AND (i.status & 2048)<>0)SQL" +
+WHERE t.xtype IN ('U','V') AND OBJECTPROPERTY(t.id, 'IsMSShipped')=0 AND i.indid>0 AND (i.status & 2048)<>0)SQL" +
 		       condition + R"SQL(
 UNION ALL
-SELECT CAST(USER_NAME(t.uid) AS varchar(256)),CAST(t.name AS varchar(256)),CAST(fk.constid AS varchar(30)),CAST(o.name AS varchar(256)),CAST('F' AS varchar(5)),CAST(fk.keyno AS varchar(20)),CAST(pc.name AS varchar(256)),CAST(USER_NAME(rt.uid) AS varchar(256)),CAST(rt.name AS varchar(256)),CAST(rc.name AS varchar(256)),CAST('' AS varchar(64)),CAST('' AS varchar(64)),CAST('' AS varchar(8000)),CAST(0 AS varchar(5)),CAST(0 AS varchar(5)),CAST('' AS varchar(64))
+SELECT CAST(USER_NAME(t.uid) AS varchar(256)),CAST(t.name AS varchar(256)),CAST(fk.constid AS varchar(30)),CAST(o.name AS varchar(256)),CAST('F' AS varchar(5)),CAST(fk.keyno AS varchar(20)),CAST(pc.name AS varchar(256)),CAST(USER_NAME(rt.uid) AS varchar(256)),CAST(rt.name AS varchar(256)),CAST(rc.name AS varchar(256)),CAST('' AS varchar(64)),CAST('' AS varchar(64)),CAST('' AS varchar(8000)),CAST('' AS varchar(1)),CAST('' AS varchar(1)),CAST('' AS varchar(64))
 FROM sysforeignkeys fk JOIN sysobjects t ON t.id=fk.fkeyid JOIN sysobjects rt ON rt.id=fk.rkeyid JOIN sysobjects o ON o.id=fk.constid JOIN syscolumns pc ON pc.id=fk.fkeyid AND pc.colid=fk.fkey JOIN syscolumns rc ON rc.id=fk.rkeyid AND rc.colid=fk.rkey
-WHERE t.xtype IN ('U','V'))SQL" +
+WHERE t.xtype IN ('U','V') AND OBJECTPROPERTY(t.id, 'IsMSShipped')=0)SQL" +
 		       condition + " ORDER BY 1,2,3,6";
 	}
 	throw InvalidInputException("Unsupported sqlserver_relational_metadata category \"%s\"", category);

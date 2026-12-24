@@ -121,7 +121,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterFQEFetchMetricsFunction(loader, "sqlserver_fetch_metrics", bind_fn);
 
 	ODBCMetadataFunction metadata_function;
-	loader.RegisterFunction(metadata_function);
+	TableFunctionSet metadata_set("sqlserver_metadata");
+	metadata_set.AddFunction(metadata_function);
+	metadata_function.GetSignature().AddParameter(LogicalType::VARCHAR);
+	metadata_set.AddFunction(metadata_function);
+	loader.RegisterFunction(metadata_set);
 
 	// Declare the supported forms explicitly. Instance initialization can
 	// inspect the signatures without executing a source-dependent binder.

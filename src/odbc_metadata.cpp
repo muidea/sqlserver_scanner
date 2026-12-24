@@ -140,7 +140,6 @@ static void ODBCMetadataScan(ClientContext &context, TableFunctionInput &data, D
 ODBCMetadataFunction::ODBCMetadataFunction()
     : TableFunction("sqlserver_metadata", {LogicalType::VARCHAR}, ODBCMetadataScan, ODBCMetadataBind,
                     ODBCMetadataInitGlobalState) {
-	GetSignature().AddArgs("schemas", LogicalType::VARCHAR);
 }
 
 } // namespace duckdb

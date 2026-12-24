@@ -48,54 +48,30 @@ ORDER BY name
 		if (ErrorData(ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
 			throw;
 		}
-		try {
-			auto result = transaction.Query(R"(
+		auto result = transaction.Query(R"(
 SELECT SCHEMA_NAME
 FROM INFORMATION_SCHEMA.SCHEMATA
 ORDER BY SCHEMA_NAME
 )");
-			while (result->Next()) {
-				auto schema_name = NormalizeSchemaName(result->GetString(0));
-				if (!schema_name.empty() && !ODBCSchemaIsInternal(schema_name)) {
-					schema_names.push_back(std::move(schema_name));
-				}
-			}
-		} catch (const InterruptException &) {
-			throw;
-		} catch (const Exception &inner_ex) {
-			if (ErrorData(inner_ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
-				throw;
-			}
-		} catch (...) {
-			if (context.IsInterrupted()) {
-				throw InterruptException();
+		while (result->Next()) {
+			auto schema_name = NormalizeSchemaName(result->GetString(0));
+			if (!schema_name.empty() && !ODBCSchemaIsInternal(schema_name)) {
+				schema_names.push_back(std::move(schema_name));
 			}
 		}
 	} catch (...) {
 		if (context.IsInterrupted()) {
 			throw InterruptException();
 		}
-		try {
-			auto result = transaction.Query(R"(
+		auto result = transaction.Query(R"(
 SELECT SCHEMA_NAME
 FROM INFORMATION_SCHEMA.SCHEMATA
 ORDER BY SCHEMA_NAME
 )");
-			while (result->Next()) {
-				auto schema_name = NormalizeSchemaName(result->GetString(0));
-				if (!schema_name.empty() && !ODBCSchemaIsInternal(schema_name)) {
-					schema_names.push_back(std::move(schema_name));
-				}
-			}
-		} catch (const InterruptException &) {
-			throw;
-		} catch (const Exception &inner_ex) {
-			if (ErrorData(inner_ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
-				throw;
-			}
-		} catch (...) {
-			if (context.IsInterrupted()) {
-				throw InterruptException();
+		while (result->Next()) {
+			auto schema_name = NormalizeSchemaName(result->GetString(0));
+			if (!schema_name.empty() && !ODBCSchemaIsInternal(schema_name)) {
+				schema_names.push_back(std::move(schema_name));
 			}
 		}
 	}
