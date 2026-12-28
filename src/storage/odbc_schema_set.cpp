@@ -77,10 +77,7 @@ ORDER BY SCHEMA_NAME
 	}
 
 	auto default_schema = catalog.Cast<ODBCCatalog>().GetDefaultSchema();
-	if (!default_schema.empty()) {
-		schema_names.push_back(default_schema);
-	}
-	if (schema_names.empty()) {
+	if (default_schema.empty() && schema_names.empty()) {
 		schema_names.emplace_back("dbo");
 	}
 

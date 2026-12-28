@@ -686,9 +686,11 @@ static string Metadata(Session &s, const Data &d, std::unordered_set<string> *co
 		Reject();
 	auto features = s.Scalar(
 	    "SELECT CONVERT(varchar(20),(SELECT COUNT_BIG(*) FROM sys.triggers WHERE parent_id=" + obj +
-	    ")+(SELECT COUNT_BIG(*) FROM sys.foreign_keys WHERE parent_object_id=" + obj + " OR referenced_object_id=" +
-	    obj + ")+(SELECT COUNT_BIG(*) FROM sys.check_constraints WHERE parent_object_id=" + obj +
-	    ")+(SELECT COUNT_BIG(*) FROM sys.security_predicates WHERE target_object_id=" + obj +
+	    ")+(SELECT COUNT_BIG(*) FROM sys.foreign_keys WHERE (parent_object_id=" + obj + " OR referenced_object_id=" +
+	    obj + ") AND (is_disabled=1 OR is_not_trusted=1 OR is_not_for_replication=1 OR delete_referential_action<>0 OR "
+	    "update_referential_action<>0))+(SELECT COUNT_BIG(*) FROM sys.check_constraints WHERE parent_object_id=" +
+	    obj + " AND (is_disabled=1 OR is_not_trusted=1 OR is_not_for_replication=1 OR DATALENGTH(COALESCE(definition,''))>3900))"
+	    "+(SELECT COUNT_BIG(*) FROM sys.security_predicates WHERE target_object_id=" + obj +
 	    ")+(SELECT COUNT_BIG(*) FROM sys.external_tables WHERE object_id=" + obj +
 	    ")+(SELECT COUNT_BIG(*) FROM sys.partitions WHERE object_id=" + obj +
 	    " AND partition_number>1)+(SELECT COUNT_BIG(*) FROM sys.indexes WHERE object_id=" + obj +
@@ -735,6 +737,15 @@ static string Metadata(Session &s, const Data &d, std::unordered_set<string> *co
 	                          "CONVERT(varchar(20),object_id),name,type,CONVERT(varchar(33),create_date,126),CONVERT("
 	                          "varchar(33),modify_date,126) FROM sys.objects WHERE parent_object_id=" +
 	                          obj + " ORDER BY object_id");
+	auto incoming_fks = s.Rows("SELECT "
+	                           "CONVERT(varchar(20),object_id),CONVERT(varchar(20),parent_object_id),"
+	                           "CONVERT(varchar(33),modify_date,126),CONVERT(varchar(5),delete_referential_action),"
+	                           "CONVERT(varchar(5),update_referential_action) FROM sys.foreign_keys "
+	                           "WHERE referenced_object_id=" +
+	                           obj + " ORDER BY object_id");
+	auto check_defs = s.Rows("SELECT CONVERT(varchar(20),object_id),COALESCE(definition,'') "
+	                         "FROM sys.check_constraints WHERE parent_object_id=" +
+	                         obj + " ORDER BY object_id");
 	string single_pk_column_id;
 	for (auto &idx : indexes) {
 		if (idx[4] != "1")
@@ -748,7 +759,8 @@ static string Metadata(Session &s, const Data &d, std::unordered_set<string> *co
 			single_pk_column_id = pk_cols[0];
 		break;
 	}
-	auto revision = JSONRows(table) + JSONRows(cols) + JSONRows(indexes) + JSONRows(keys) + JSONRows(constraints);
+	auto revision = JSONRows(table) + JSONRows(cols) + JSONRows(indexes) + JSONRows(keys) + JSONRows(constraints) +
+	                JSONRows(incoming_fks) + JSONRows(check_defs);
 	string out = "{\"database\":" + JSON(s.Scalar("SELECT DB_NAME()")) + ",\"schema\":" + JSON(d.schema) +
 	             ",\"table\":" + JSON(d.table) + ",\"object_id\":" + JSON(table[0][0]) +
 	             ",\"revision\":" + JSON(revision) + ",\"columns\":[";
