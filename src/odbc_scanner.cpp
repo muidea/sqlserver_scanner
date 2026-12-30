@@ -542,6 +542,10 @@ WHERE t.xtype IN ('U','V') AND OBJECTPROPERTY(t.id, 'IsMSShipped')=0)SQL" +
 	throw InvalidInputException("Unsupported sqlserver_relational_metadata category \"%s\"", category);
 }
 
+static string SQLServerCapabilitiesProbeSQL() {
+	return "SELECT CAST(CASE WHEN OBJECT_ID('sys.objects') IS NOT NULL AND OBJECT_ID('sys.schemas') IS NOT NULL AND OBJECT_ID('sys.columns') IS NOT NULL AND OBJECT_ID('sys.default_constraints') IS NOT NULL AND OBJECT_ID('sys.identity_columns') IS NOT NULL AND OBJECT_ID('sys.computed_columns') IS NOT NULL AND OBJECT_ID('sys.key_constraints') IS NOT NULL AND OBJECT_ID('sys.foreign_keys') IS NOT NULL AND OBJECT_ID('sys.check_constraints') IS NOT NULL AND OBJECT_ID('sys.indexes') IS NOT NULL AND OBJECT_ID('sys.index_columns') IS NOT NULL AND COL_LENGTH('sys.indexes', 'filter_definition') IS NOT NULL AND COL_LENGTH('sys.index_columns', 'is_included_column') IS NOT NULL THEN 1 ELSE 0 END AS varchar(5)) AS modern_catalog_supported";
+}
+
 static string SQLServerRelationalMetadataSQL(const string &category, const string &schema, bool legacy,
                                              const vector<string> &tables) {
 	if (legacy) {
@@ -549,7 +553,7 @@ static string SQLServerRelationalMetadataSQL(const string &category, const strin
 	}
 	auto condition = SQLServerMetadataScope(schema, tables, false);
 	if (category == "capabilities") {
-		return "SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(128)) AS product_version";
+		return SQLServerCapabilitiesProbeSQL();
 	}
 	if (category == "columnProperties") {
 		return R"SQL(SELECT CAST(s.name AS varchar(256)) AS schema_name,CAST(t.name AS varchar(256)) AS table_name,CAST(c.name AS varchar(256)) AS column_name,CAST(c.column_id AS varchar(20)) AS column_id,CAST(c.is_nullable AS varchar(5)) AS is_nullable,CAST(COALESCE(dc.definition,'') AS varchar(max)) AS default_definition,CAST(c.is_identity AS varchar(5)) AS is_identity,COALESCE(CAST(ic.seed_value AS varchar(128)),'') AS identity_seed,COALESCE(CAST(ic.increment_value AS varchar(128)),'') AS identity_increment,CAST(c.is_computed AS varchar(5)) AS is_computed,CAST(COALESCE(cc.definition,'') AS varchar(max)) AS computed_definition,CAST(ty.name AS varchar(256)) AS type_name
@@ -631,18 +635,17 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 	auto &transaction = ODBCTransaction::Get(context, catalog);
 	bool legacy = false;
 	if (category != "capabilities" && !odbc_catalog.TryGetCachedLegacyVersion(legacy)) {
-		auto version_result =
-		    transaction.GetConnection().Query("SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(128))",
-		                                      ODBCResultStreaming::FORCE_MATERIALIZATION, &context);
-		if (!version_result->Next()) {
-			throw InvalidInputException("SQL Server product version query returned no rows");
+		auto caps_result = transaction.GetConnection().Query(SQLServerCapabilitiesProbeSQL(),
+		                                                     ODBCResultStreaming::FORCE_MATERIALIZATION, &context);
+		if (!caps_result->Next()) {
+			throw InvalidInputException("SQL Server catalog capability query returned no rows");
 		}
-		auto version = version_result->GetString(0);
-		try {
-			legacy = std::stoi(version.substr(0, version.find('.'))) < 10;
-		} catch (...) {
-			throw InvalidInputException("Unable to parse SQL Server product version \"%s\"", version);
+		auto supported = caps_result->GetString(0);
+		StringUtil::Trim(supported);
+		if (supported != "1" && supported != "0") {
+			throw InvalidInputException("Unexpected SQL Server catalog capability value \"%s\"", supported);
 		}
+		legacy = supported != "1";
 		odbc_catalog.CacheLegacyVersion(legacy);
 	}
 	auto sql = SQLServerRelationalMetadataSQL(category, schema, legacy, tables);

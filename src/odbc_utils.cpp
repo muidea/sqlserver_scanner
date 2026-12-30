@@ -1,6 +1,7 @@
 #include "guarded_odbc_source_error.hpp"
 #include "odbc_utils.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -482,6 +483,22 @@ bool ODBCUtils::TryTransformConstant(const Value &val, const string &remote_type
 	}
 	if (val.type().id() == LogicalTypeId::BOOLEAN) {
 		out = BooleanValue::Get(val) ? "1" : "0";
+		return true;
+	}
+	if (val.type().id() == LogicalTypeId::FLOAT) {
+		if (!std::isfinite(FloatValue::Get(val))) {
+			out.clear();
+			return false;
+		}
+		out = val.ToSQLString();
+		return true;
+	}
+	if (val.type().id() == LogicalTypeId::DOUBLE) {
+		if (!std::isfinite(DoubleValue::Get(val))) {
+			out.clear();
+			return false;
+		}
+		out = val.ToSQLString();
 		return true;
 	}
 	if (val.type().IsNumeric()) {
