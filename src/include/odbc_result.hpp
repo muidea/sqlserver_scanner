@@ -85,12 +85,14 @@ private:
 
 	bool is_streaming = false;
 	bool stream_exhausted = false;
+	bool has_deadline = false;
+	std::chrono::steady_clock::time_point deadline {};
 
 	// Materialized mode: cached chunks for full result set
 	vector<unique_ptr<DataChunk>> cached_chunks;
 	idx_t current_chunk_idx = 0;
 
-	bool FetchNext();
+	bool FetchNext(const ODBCStatementCancelGuard *cancel_guard = nullptr);
 	void HandleTruncatedData();
 	void WriteToChunk(DataChunk &chunk, idx_t row);
 	void CheckColumnIdx(idx_t col);

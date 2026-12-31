@@ -105,7 +105,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		}
 
 		try {
-			ODBCStatementCancelGuard cancel_guard(context, hstmt, has_deadline, deadline);
+			ODBCStatementCancelGuard cancel_guard(context, hstmt, has_deadline, deadline, "source_execute");
 			cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
 			retcode = SQLExecDirectWithFallback(hstmt, query);
 			// FreeTDS returns SQL_NO_DATA for SET statements and 0-row DML without diagnostics.
@@ -150,7 +150,8 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		}
 	}
 
-	ODBCStatementCancelGuard cancel_guard(context, stmt, has_deadline, deadline);
+	ODBCStatementCancelGuard cancel_guard(context, stmt, has_deadline, deadline,
+	                                      params.empty() ? "source_execute" : "source_prepare");
 	cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
 
 	// FreeTDS has a cursor-state bug for prepared statements that return
@@ -181,6 +182,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 			affected_rows = -1;
 		}
 		SQLSMALLINT num_cols = 0;
+		cancel_guard.SetStage("source_num_result_cols");
 		SQLRETURN col_ret = SQLNumResultCols(stmt, &num_cols);
 		if (SQL_SUCCEEDED(col_ret) && num_cols > 0) {
 			affected_rows = -1;
@@ -215,6 +217,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		}
 	}
 
+	cancel_guard.SetStage("source_execute");
 	retcode = SQLExecute(stmt);
 	if (retcode == SQL_NO_DATA) {
 		cancel_guard.ThrowIfInterruptedOrTimedOut("source_execute");
@@ -238,6 +241,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	// - DML queries (INSERT, UPDATE, DELETE) return >= 0
 	// But some ODBC drivers might return 0 for SELECT queries, so we need to check column count
 	SQLSMALLINT num_cols = 0;
+	cancel_guard.SetStage("source_num_result_cols");
 	SQLRETURN col_ret = SQLNumResultCols(stmt, &num_cols);
 	if (SQL_SUCCEEDED(col_ret) && num_cols > 0) {
 		// This is a SELECT query, force affected_rows to -1
@@ -330,15 +334,28 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 
 	// Get number of result columns
 	SQLSMALLINT num_cols = 0;
-	retcode = SQLNumResultCols(hstmt, &num_cols);
-	if (!SQL_SUCCEEDED(retcode)) {
-		num_cols = 0;
-	}
-
-	// For SELECT queries, affected_rows will be -1, but we still need to process the result set
-	if (affected_rows == static_cast<idx_t>(-1) && num_cols == 0) {
-		// Try to get column count again - some drivers might not set it immediately
+	try {
+		ODBCStatementCancelGuard cancel_guard(context, hstmt, has_deadline, deadline, "source_num_result_cols");
+		cancel_guard.ThrowIfInterruptedOrTimedOut("source_num_result_cols");
 		retcode = SQLNumResultCols(hstmt, &num_cols);
+		if (!SQL_SUCCEEDED(retcode)) {
+			num_cols = 0;
+		}
+		cancel_guard.ThrowIfInterruptedOrTimedOut("source_num_result_cols");
+
+		// For SELECT queries, affected_rows will be -1, but we still need to process the result set
+		if (affected_rows == static_cast<idx_t>(-1) && num_cols == 0) {
+			// Try to get column count again - some drivers might not set it immediately
+			retcode = SQLNumResultCols(hstmt, &num_cols);
+		}
+		cancel_guard.ThrowIfInterruptedOrTimedOut("source_num_result_cols");
+	} catch (const std::exception &) {
+		// cancel_guard has already drained before freeing the statement handle.
+		if (hstmt != SQL_NULL_HSTMT) {
+			SQLFreeHandle(SQL_HANDLE_STMT, hstmt);
+		}
+		ReleaseConnection();
+		throw;
 	}
 
 	try {
@@ -415,39 +432,49 @@ void ODBCConnection::DescribeQuery(const string &query, vector<string> &names, v
 		if (!SQL_SUCCEEDED(retcode)) {
 			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, hdbc, "source_prepare", query, "sqlserver");
 		}
-		ODBCStatementCancelGuard cancel_guard(context, statement.get(), false,
-		                                      std::chrono::steady_clock::time_point {});
-		cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
-		retcode = SQLPrepareWithFallback(statement.get(), query);
-		if (!SQL_SUCCEEDED(retcode)) {
+		{
+			// Ensure cancel_guard drains any in-flight SQLCancelHandle before
+			// statement.reset() frees the ODBC statement handle.
+			ODBCStatementCancelGuard cancel_guard(context, statement.get(), false,
+			                                      std::chrono::steady_clock::time_point {}, "source_prepare");
+			cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
+			retcode = SQLPrepareWithFallback(statement.get(), query);
+			if (!SQL_SUCCEEDED(retcode)) {
+				cancel_guard.ThrowIfInterrupted();
+				ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query, "sqlserver");
+			}
 			cancel_guard.ThrowIfInterrupted();
-			ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query, "sqlserver");
-		}
-		SQLSMALLINT num_cols = 0;
-		retcode = SQLNumResultCols(statement.get(), &num_cols);
-		if (!SQL_SUCCEEDED(retcode) || num_cols <= 0) {
-			fallback_zero_row = true;
-		} else {
-			for (SQLSMALLINT i = 0; i < num_cols; i++) {
-				SQLCHAR col_name[256] = {};
-				SQLCHAR type_name_buf[256] = {};
-				SQLSMALLINT name_len = 0, data_type = 0, decimal_digits = 0, nullable = 0, type_name_len = 0;
-				SQLULEN column_size = 0;
-				SQLLEN unused_attr = 0;
-				retcode = SQLDescribeCol(statement.get(), i + 1, col_name, sizeof(col_name), &name_len, &data_type,
-				                         &column_size, &decimal_digits, &nullable);
-				if (!SQL_SUCCEEDED(retcode)) {
-					ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query, "sqlserver");
+			SQLSMALLINT num_cols = 0;
+			cancel_guard.SetStage("source_num_result_cols");
+			retcode = SQLNumResultCols(statement.get(), &num_cols);
+			cancel_guard.ThrowIfInterrupted();
+			if (!SQL_SUCCEEDED(retcode) || num_cols <= 0) {
+				fallback_zero_row = true;
+			} else {
+				cancel_guard.SetStage("source_describe");
+				for (SQLSMALLINT i = 0; i < num_cols; i++) {
+					cancel_guard.ThrowIfInterrupted();
+					SQLCHAR col_name[256] = {};
+					SQLCHAR type_name_buf[256] = {};
+					SQLSMALLINT name_len = 0, data_type = 0, decimal_digits = 0, nullable = 0, type_name_len = 0;
+					SQLULEN column_size = 0;
+					SQLLEN unused_attr = 0;
+					retcode = SQLDescribeCol(statement.get(), i + 1, col_name, sizeof(col_name), &name_len, &data_type,
+					                         &column_size, &decimal_digits, &nullable);
+					if (!SQL_SUCCEEDED(retcode)) {
+						cancel_guard.ThrowIfInterrupted();
+						ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query, "sqlserver");
+					}
+					string type_name;
+					if (SQL_SUCCEEDED(SQLColAttribute(statement.get(), i + 1, SQL_DESC_TYPE_NAME, type_name_buf,
+					                                  sizeof(type_name_buf), &type_name_len, &unused_attr)) &&
+					    type_name_len > 0) {
+						type_name.assign(reinterpret_cast<char *>(type_name_buf), type_name_len);
+					}
+					names.emplace_back(reinterpret_cast<char *>(col_name), name_len > 0 ? name_len : 0);
+					types.push_back(
+					    ODBCTypes::ODBCToLogicalType(type_config, data_type, column_size, decimal_digits, type_name));
 				}
-				string type_name;
-				if (SQL_SUCCEEDED(SQLColAttribute(statement.get(), i + 1, SQL_DESC_TYPE_NAME, type_name_buf,
-				                                  sizeof(type_name_buf), &type_name_len, &unused_attr)) &&
-				    type_name_len > 0) {
-					type_name.assign(reinterpret_cast<char *>(type_name_buf), type_name_len);
-				}
-				names.emplace_back(reinterpret_cast<char *>(col_name), name_len > 0 ? name_len : 0);
-				types.push_back(
-				    ODBCTypes::ODBCToLogicalType(type_config, data_type, column_size, decimal_digits, type_name));
 			}
 		}
 		statement.reset();
